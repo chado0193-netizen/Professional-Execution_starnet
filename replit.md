@@ -54,14 +54,15 @@ Done so far:
 - Improved `Logger`: accepts `unknown` for the `error` arg, auto-disables console output when `NODE_ENV === "production"`, exposes `setConsoleEnabled(...)`
 - TypeScript: clean (`pnpm --filter @workspace/starnet run typecheck` passes)
 - App verified visually: Arabic landing page (StarNet, three feature cards, identity-creation CTA) renders correctly
+- **Consolidated the App Engine.** There were two parallel `AppEngine` classes both exporting `appEngine` and `AppManifest` from different paths (`apps/index.ts` used by the UI, `apps/app-engine.ts` re-exported by the public barrel). Folded the unique capabilities of `app-engine.ts` (DAG-based install, `distributedStorage` persistence, `suspendApp`/`reactivateApp`, `updatePermissions`) into the canonical `apps/index.ts` `AppEngine`, deleted `app-engine.ts`, and re-pointed the barrel. Also fixed a charging bug: `installApp` previously called `flowEconomy.consume(id, "premium_features")` which always charged the default 30 Flow regardless of the declared 5 Flow install cost; now uses the explicit-amount overload `consume(id, INSTALL_COST, "premium_features")`. Persistence is now write-through to both `localStorage` (sync, fast boot) and `distributedStorage` (replicated).
+- **Verified `FlowEconomy.transfer()` is fully implemented** in `core/index.ts` (ledger debit/credit, transaction hash chained from previous block, validation against self-transfer / insufficient balance / bad params). Earlier session notes had it down as incomplete — that was wrong.
 
 Known follow-ups from the plan (not yet started):
 
-- Split files >500 lines (12 files; largest: `messaging/index.ts` 898, `core/index.ts` 883, `search/index.ts` 849, `components/ui/sidebar.tsx` 771)
+- Split files >500 lines (12 files; largest: `messaging/index.ts` 898, `core/index.ts` 883, `search/index.ts` 849, `apps/index.ts` ~720 after consolidation, `components/ui/sidebar.tsx` 771)
 - Reduce `any` usage (~80 occurrences)
 - Add missing `key={...}` props in lists
 - JSDoc + per-engine README files
-- Vitest unit tests for engines (target 20+)
+- Vitest unit tests for engines (target 20+) — should include AppEngine install/uninstall/suspend and FlowEconomy grant/consume/transfer
 - Performance: route-level lazy loading + code splitting
-- Complete Flow Economy `transfer()` and the App Engine
 - Integration tests across engines

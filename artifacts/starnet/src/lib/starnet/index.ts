@@ -40,5 +40,12 @@ export { web2Bridge } from "./bridge/web2-bridge"
 export type { SiteAnalysis, BridgeResult, BridgeOptions, AlternativeApp } from "./bridge/web2-bridge"
 
 // App Engine
-export { appEngine } from "./apps/app-engine"
-export type { AppManifest, InstalledApp, AppRuntime, AppPermission, SandboxConfig } from "./apps/app-engine"
+export { appEngine, appRegistry, sandbox } from "./apps"
+export type {
+  AppManifest,
+  InstalledApp,
+  AppInstance,
+  AppExecutionResult,
+  AppPermission,
+  AppStatus,
+} from "./apps"
