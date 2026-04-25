@@ -22,7 +22,20 @@ pnpm workspace monorepo. The active artifact is **StarNet** — a decentralized 
 
 - `pnpm --filter @workspace/starnet run dev` — start the StarNet dev server (also wired as the workflow `artifacts/starnet: web`)
 - `pnpm --filter @workspace/starnet run typecheck` — TypeScript check (must stay clean)
+- `pnpm --filter @workspace/starnet run test` — run the Vitest suite once
+- `pnpm --filter @workspace/starnet run test:watch` — Vitest in watch mode
 - `pnpm --filter @workspace/starnet run build` — production build (drops `console.*` and `debugger` via esbuild)
+
+## Test setup
+
+- Vitest 3 with the `jsdom` environment.
+- `vitest.config.ts` mirrors the main Vite `@/*` and `@assets/*` aliases.
+- `src/test/setup.ts` is the global setup. It:
+  - Polyfills `globalThis.crypto` from Node's `webcrypto` so engines that call into Web Crypto work.
+  - Silences the `Logger` (no console flooding during tests).
+  - Replaces `distributedStorage.{getItem,setItem,removeItem}` with an in-memory map per test so no IndexedDB state leaks between cases.
+  - Clears `window.localStorage` and the `flowEconomy` ledger / transaction log in `beforeEach`.
+- For tests to instantiate fresh isolated engines, the `FlowEconomy` and `AppEngine` classes are exported alongside their singletons (`flowEconomy`, `appEngine`).
 
 ## Internal architecture (StarNet)
 
@@ -56,6 +69,9 @@ Done so far:
 - App verified visually: Arabic landing page (StarNet, three feature cards, identity-creation CTA) renders correctly
 - **Consolidated the App Engine.** There were two parallel `AppEngine` classes both exporting `appEngine` and `AppManifest` from different paths (`apps/index.ts` used by the UI, `apps/app-engine.ts` re-exported by the public barrel). Folded the unique capabilities of `app-engine.ts` (DAG-based install, `distributedStorage` persistence, `suspendApp`/`reactivateApp`, `updatePermissions`) into the canonical `apps/index.ts` `AppEngine`, deleted `app-engine.ts`, and re-pointed the barrel. Also fixed a charging bug: `installApp` previously called `flowEconomy.consume(id, "premium_features")` which always charged the default 30 Flow regardless of the declared 5 Flow install cost; now uses the explicit-amount overload `consume(id, INSTALL_COST, "premium_features")`. Persistence is now write-through to both `localStorage` (sync, fast boot) and `distributedStorage` (replicated).
 - **Verified `FlowEconomy.transfer()` is fully implemented** in `core/index.ts` (ledger debit/credit, transaction hash chained from previous block, validation against self-transfer / insufficient balance / bad params). Earlier session notes had it down as incomplete — that was wrong.
+- **Vitest harness in place + 33 tests green.** Two suites covering exactly the two engines we restructured:
+  - `src/lib/starnet/core/flow-economy.test.ts` (15 tests): grant credits + totalEarned, rejects unknown reasons / empty id; consume both signatures (service-name and explicit-amount — locks in the install-cost regression); insufficient-balance rejection leaves ledger untouched; transfer atomicity, self-transfer rejection, parameter validation, sender+receiver tx visibility; getTransactions windowing.
+  - `src/lib/starnet/apps/app-engine.test.ts` (18 tests): install rejects unknown ids and missing required permissions; charges exactly `INSTALL_COST` Flow (regression lock); rejects under-funded installs; correctly splits granted/denied permissions; rejects double-install; persists to localStorage; suspend blocks `launchApp`; reactivate restores it; reactivating an unsuspended app is a no-op; `launchApp` is idempotent; `stopApp` reverts status; `updatePermissions` returns `null` for uninstalled and persists for installed; `uninstallApp` clears scoped storage but leaves unrelated keys; uninstall stops a running instance; `appRegistry` ships ≥6 default Arabic apps and search-by-tag works (`تشفير`).
 
 Known follow-ups from the plan (not yet started):
 
@@ -63,6 +79,6 @@ Known follow-ups from the plan (not yet started):
 - Reduce `any` usage (~80 occurrences)
 - Add missing `key={...}` props in lists
 - JSDoc + per-engine README files
-- Vitest unit tests for engines (target 20+) — should include AppEngine install/uninstall/suspend and FlowEconomy grant/consume/transfer
+- More Vitest coverage: substrate (capability-engine, lifecycle-engine, invariant-verifier), distributed-storage (TTL/replication), value-engine, smart-search
 - Performance: route-level lazy loading + code splitting
 - Integration tests across engines

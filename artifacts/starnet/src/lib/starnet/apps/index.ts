@@ -444,10 +444,10 @@ export const appRegistry = new AppRegistry()
 // APP ENGINE
 // ============================================
 
-const STORAGE_KEY = "starnet_installed_apps"
-const INSTALL_COST = 5 // Flow charged on install
+export const STORAGE_KEY = "starnet_installed_apps"
+export const INSTALL_COST = 5 // Flow charged on install
 
-class AppEngine {
+export class AppEngine {
   private installedApps: Map<string, InstalledApp> = new Map()
   private runningInstances: Map<string, AppInstance> = new Map()
   private hydrated = false

@@ -659,7 +659,7 @@ export type ServiceType =
   | "governance_vote"
   | "premium_features"
 
-class FlowEconomy {
+export class FlowEconomy {
   private static instance: FlowEconomy
   private ledger: Map<string, FlowBalance> = new Map()
   private transactions: FlowTransaction[] = []
