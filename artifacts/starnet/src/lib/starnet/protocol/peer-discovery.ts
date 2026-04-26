@@ -1,88 +1,91 @@
+/**
+ * ═══════════════════════════════════════════════════════════════
+ * Peer Discovery Engine — Kademlia-style DHT over SGN
+ * ═══════════════════════════════════════════════════════════════
+ *
+ * Discovers peers via the distributed signaling layer, maintains a
+ * 256-bucket Kademlia routing table over them, periodically pings
+ * connected peers to update latency / reputation, and prunes stale
+ * entries. Acts as the directory the rest of the stack queries when
+ * it needs a peer with a particular capability (storage, relay, etc).
+ *
+ * Implementation is split for readability:
+ *   - `peer-discovery-types.ts`     — types + tunables + defaults
+ *   - `peer-discovery-kademlia.ts`  — pure DHT math helpers
+ *   - `peer-discovery.ts`           — this file — engine + singleton
+ */
+
+import { logger } from "../core"
 import { distributedSignaling } from "./signaling"
 import { sgnProtocolEngine } from "./sgn-protocol"
-import { logger } from "../core"
 
-// Types
-export interface DiscoveredPeer {
-  id: string
-  publicKey: string
-  address: string
-  port: number
-  reputation: number
-  lastSeen: number
-  latency: number
-  capabilities: PeerCapability[]
-  zone: string
-}
+import {
+  calculateDistance,
+  calculateVariance,
+  mapCapabilities,
+} from "./peer-discovery-kademlia"
+import { RoutingTable } from "./peer-discovery-routing-table"
+import {
+  ALPHA,
+  DEFAULT_DISCOVERY_CONFIG,
+  LATENCY_HISTORY_LIMIT,
+  PEER_TIMEOUT_MS,
+  PING_INTERVAL_MS,
+  REPUTATION_BOOTSTRAP,
+  REPUTATION_FAIR_DELTA,
+  REPUTATION_FAIR_FLOOR,
+  REPUTATION_FAIR_LATENCY_MS,
+  REPUTATION_GOOD_DELTA,
+  REPUTATION_GOOD_LATENCY_MS,
+  REPUTATION_NEUTRAL,
+  REPUTATION_POOR_DELTA,
+  REPUTATION_STABILITY_BONUS,
+  REPUTATION_STABILITY_SAMPLES,
+  REPUTATION_STABILITY_VARIANCE_THRESHOLD,
+  STALE_MULTIPLIER,
+  type DiscoveredPeer,
+  type DiscoveryConfig,
+  type PeerCapability,
+  type PeerDiscoveryStats,
+} from "./peer-discovery-types"
 
-export type PeerCapability = "relay" | "storage" | "search" | "bridge" | "validator"
-
-export interface DiscoveryConfig {
-  maxPeers: number
-  minPeers: number
-  discoveryInterval: number
-  bootstrapNodes: string[]
-  enableDHT: boolean
-  enableMDNS: boolean
-}
-
-export interface RoutingTableEntry {
-  peerId: string
-  distance: number
-  lastContact: number
-  failureCount: number
-}
-
-// Constants
-const K_BUCKET_SIZE = 20
-const ALPHA = 3 // Parallel lookups
-const PEER_TIMEOUT = 30000
-const DISCOVERY_ROUND_INTERVAL = 15000
-const PING_INTERVAL = 10000
+// Re-export the type surface so existing imports
+// `from "@/lib/starnet/protocol/peer-discovery"` keep working.
+export type {
+  DiscoveredPeer,
+  DiscoveryConfig,
+  PeerCapability,
+  PeerDiscoveryStats,
+  RoutingTableEntry,
+} from "./peer-discovery-types"
 
 class PeerDiscoveryEngine {
   private localPeerId = ""
   private discoveredPeers: Map<string, DiscoveredPeer> = new Map()
-  private routingTable: Map<number, RoutingTableEntry[]> = new Map()
-  private config: DiscoveryConfig
-  private discoveryInterval: NodeJS.Timeout | null = null
-  private pingInterval: NodeJS.Timeout | null = null
+  private routingTable = new RoutingTable()
+  private config: DiscoveryConfig = { ...DEFAULT_DISCOVERY_CONFIG }
+  private discoveryInterval: ReturnType<typeof setInterval> | null = null
+  private pingInterval: ReturnType<typeof setInterval> | null = null
   private isRunning = false
   private onPeerDiscovered: ((peer: DiscoveredPeer) => void)[] = []
   private onPeerLost: ((peerId: string) => void)[] = []
   private peerLatencyMap: Map<string, number[]> = new Map()
 
-  constructor() {
-    this.config = {
-      maxPeers: 50,
-      minPeers: 5,
-      discoveryInterval: DISCOVERY_ROUND_INTERVAL,
-      bootstrapNodes: [], // Empty by default - will discover from DHT
-      enableDHT: true,
-      enableMDNS: false, // Disabled for now - focus on DHT
-    }
+  // ============================================
+  // LIFECYCLE
+  // ============================================
 
-    // Initialize k-buckets (256 buckets for SHA-256)
-    for (let i = 0; i < 256; i++) {
-      this.routingTable.set(i, [])
-    }
-  }
-
-  /**
-   * Initialize peer discovery
-   */
   async initialize(peerId: string, config?: Partial<DiscoveryConfig>): Promise<void> {
     this.localPeerId = peerId
-    if (config) {
-      this.config = { ...this.config, ...config }
-    }
-
-    logger.log("INFO", "PeerDiscovery", "Initializing with peer ID:", peerId.substring(0, 16))
+    if (config) this.config = { ...this.config, ...config }
+    logger.log(
+      "INFO",
+      "PeerDiscovery",
+      "Initializing with peer ID:",
+      peerId.substring(0, 16),
+    )
   }
 
-  /**
-   * Start peer discovery process
-   */
   async start(): Promise<void> {
     if (this.isRunning) return
     this.isRunning = true
@@ -91,23 +94,17 @@ class PeerDiscoveryEngine {
 
     await this.discoverFromDHT()
 
-    // Start periodic discovery
     this.discoveryInterval = setInterval(async () => {
       await this.runDiscoveryRound()
     }, this.config.discoveryInterval)
 
-    // Start ping monitoring
     this.pingInterval = setInterval(async () => {
       await this.pingAllPeers()
-    }, PING_INTERVAL)
+    }, PING_INTERVAL_MS)
 
-    // Initial discovery round
     await this.runDiscoveryRound()
   }
 
-  /**
-   * Stop peer discovery
-   */
   stop(): void {
     this.isRunning = false
     if (this.discoveryInterval) {
@@ -121,56 +118,47 @@ class PeerDiscoveryEngine {
     logger.log("INFO", "PeerDiscovery", "Stopped")
   }
 
+  // ============================================
+  // DISCOVERY (private)
+  // ============================================
+
   private async discoverFromDHT(): Promise<void> {
     try {
       logger.log("INFO", "PeerDiscovery", "Discovering peers from DHT...")
       const announcements = await distributedSignaling.discoverPeers()
 
       for (const announcement of announcements) {
-        // Skip self
         if (announcement.peerId === this.localPeerId) continue
 
         const peer: DiscoveredPeer = {
           id: announcement.peerId,
           publicKey: JSON.stringify(announcement.publicKey),
-          address: announcement.endpoint || `peer://${announcement.peerId.substring(0, 16)}`,
+          address:
+            announcement.endpoint ||
+            `peer://${announcement.peerId.substring(0, 16)}`,
           port: 0,
-          reputation: 50, // Start with neutral reputation
+          reputation: REPUTATION_NEUTRAL,
           lastSeen: announcement.timestamp,
           latency: 0,
-          capabilities: this.mapCapabilities(announcement.capabilities),
+          capabilities: mapCapabilities(announcement.capabilities),
           zone: "dht",
         }
 
         this.addPeer(peer)
       }
 
-      logger.log("INFO", "PeerDiscovery", "Discovered", [announcements.length, "peers from DHT"])
+      logger.log("INFO", "PeerDiscovery", "Discovered", [
+        announcements.length,
+        "peers from DHT",
+      ])
     } catch (error) {
       logger.log("WARN", "PeerDiscovery", "Failed to discover from DHT:", error)
     }
   }
 
-  private mapCapabilities(caps: string[]): PeerCapability[] {
-    const mapped: PeerCapability[] = []
-    for (const cap of caps) {
-      if (cap === "storage") mapped.push("storage")
-      else if (cap === "webrtc") mapped.push("relay")
-      else if (cap === "messaging") mapped.push("relay")
-    }
-    // Add default capabilities if empty
-    if (mapped.length === 0) mapped.push("relay")
-    return mapped
-  }
-
-  /**
-   * Run a discovery round
-   */
   private async runDiscoveryRound(): Promise<void> {
-    // Prune stale peers first
     this.pruneStale()
 
-    // Rediscover from DHT if we're below minimum
     if (this.discoveredPeers.size < this.config.minPeers) {
       await this.discoverFromDHT()
     }
@@ -179,120 +167,131 @@ class PeerDiscoveryEngine {
 
     for (const connection of connectedPeers.slice(0, ALPHA)) {
       try {
-        // Request peer list via SGN
         await this.requestPeersFromConnection(connection.peerId)
-      } catch (error) {
-        logger.log("WARN", "PeerDiscovery", "Failed to request peers from:", connection.peerId.substring(0, 16))
+      } catch {
+        logger.log(
+          "WARN",
+          "PeerDiscovery",
+          "Failed to request peers from:",
+          connection.peerId.substring(0, 16),
+        )
       }
     }
 
-    // Try to connect to discovered but unconnected peers
     await this.connectToUnconnectedPeers()
   }
 
   private async requestPeersFromConnection(peerId: string): Promise<void> {
-    // Send peer request message
+    // TODO(production): wait for the matching `peer-list-response` via a
+    // request/response correlation id rather than fire-and-forget.
     await sgnProtocolEngine.sendMessage(peerId, "search", {
       type: "peer-list-request",
       requesterId: this.localPeerId,
     })
-
-    // In a real implementation, we'd wait for a response
-    // For now, the peer would respond with their known peers
   }
 
   private async connectToUnconnectedPeers(): Promise<void> {
-    const connectedPeerIds = new Set(sgnProtocolEngine.getConnectedPeers().map((p) => p.peerId))
-
-    const unconnectedPeers = Array.from(this.discoveredPeers.values()).filter(
-      (peer) => !connectedPeerIds.has(peer.id) && Date.now() - peer.lastSeen < PEER_TIMEOUT,
+    const connectedPeerIds = new Set(
+      sgnProtocolEngine.getConnectedPeers().map((p) => p.peerId),
     )
 
-    // Try to connect to up to ALPHA unconnected peers
+    const unconnectedPeers = Array.from(this.discoveredPeers.values()).filter(
+      (peer) =>
+        !connectedPeerIds.has(peer.id) &&
+        Date.now() - peer.lastSeen < PEER_TIMEOUT_MS,
+    )
+
     for (const peer of unconnectedPeers.slice(0, ALPHA)) {
       try {
-        logger.log("INFO", "PeerDiscovery", "Attempting connection to:", peer.id.substring(0, 16))
+        logger.log(
+          "INFO",
+          "PeerDiscovery",
+          "Attempting connection to:",
+          peer.id.substring(0, 16),
+        )
         await sgnProtocolEngine.connectToPeer(peer.id)
-        // Update last seen on successful connection attempt
         peer.lastSeen = Date.now()
-      } catch (error) {
-        logger.log("WARN", "PeerDiscovery", "Failed to connect to peer:", peer.id.substring(0, 16))
-        // Don't remove yet, will be pruned if stays stale
+      } catch {
+        logger.log(
+          "WARN",
+          "PeerDiscovery",
+          "Failed to connect to peer:",
+          peer.id.substring(0, 16),
+        )
+        // Don't remove yet — will be pruned if it stays stale.
       }
     }
   }
+
+  // ============================================
+  // PING / REPUTATION (private)
+  // ============================================
 
   private async pingAllPeers(): Promise<void> {
     const connectedPeers = sgnProtocolEngine.getConnectedPeers()
 
     for (const connection of connectedPeers) {
       const startTime = Date.now()
+      await sgnProtocolEngine.sendMessage(connection.peerId, "ping", {
+        timestamp: startTime,
+      })
 
-      // Ping via SGN protocol (already built-in)
-      await sgnProtocolEngine.sendMessage(connection.peerId, "ping", { timestamp: startTime })
-
-      // Update latency from connection stats
       const peer = this.discoveredPeers.get(connection.peerId)
       if (peer) {
         peer.latency = connection.latency
         peer.lastSeen = Date.now()
 
-        // Track latency history
         const history = this.peerLatencyMap.get(connection.peerId) || []
         history.push(connection.latency)
-        if (history.length > 10) history.shift() // Keep last 10
+        if (history.length > LATENCY_HISTORY_LIMIT) history.shift()
         this.peerLatencyMap.set(connection.peerId, history)
 
-        // Update reputation based on latency stability
         this.updateReputation(peer, connection)
       }
     }
   }
 
-  private updateReputation(peer: DiscoveredPeer, connection: { latency: number; status: string }): void {
+  private updateReputation(
+    peer: DiscoveredPeer,
+    connection: { latency: number; status: string },
+  ): void {
     const latencyHistory = this.peerLatencyMap.get(peer.id) || []
 
-    // Good: low latency, stable connection
-    if (connection.latency < 100 && connection.status === "connected") {
-      peer.reputation = Math.min(100, peer.reputation + 1)
-    }
-    // Fair: medium latency
-    else if (connection.latency < 300) {
-      peer.reputation = Math.max(30, peer.reputation - 0.5)
-    }
-    // Poor: high latency or unstable
-    else {
-      peer.reputation = Math.max(0, peer.reputation - 2)
+    if (
+      connection.latency < REPUTATION_GOOD_LATENCY_MS &&
+      connection.status === "connected"
+    ) {
+      peer.reputation = Math.min(100, peer.reputation + REPUTATION_GOOD_DELTA)
+    } else if (connection.latency < REPUTATION_FAIR_LATENCY_MS) {
+      peer.reputation = Math.max(
+        REPUTATION_FAIR_FLOOR,
+        peer.reputation + REPUTATION_FAIR_DELTA,
+      )
+    } else {
+      peer.reputation = Math.max(0, peer.reputation + REPUTATION_POOR_DELTA)
     }
 
-    // Bonus for consistency
-    if (latencyHistory.length >= 5) {
-      const variance = this.calculateVariance(latencyHistory)
-      if (variance < 50) {
-        // Low variance = stable
-        peer.reputation = Math.min(100, peer.reputation + 2)
+    if (latencyHistory.length >= REPUTATION_STABILITY_SAMPLES) {
+      const variance = calculateVariance(latencyHistory)
+      if (variance < REPUTATION_STABILITY_VARIANCE_THRESHOLD) {
+        peer.reputation = Math.min(
+          100,
+          peer.reputation + REPUTATION_STABILITY_BONUS,
+        )
       }
     }
   }
 
-  private calculateVariance(values: number[]): number {
-    if (values.length === 0) return 0
-    const mean = values.reduce((a, b) => a + b, 0) / values.length
-    const variance = values.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / values.length
-    return Math.sqrt(variance)
-  }
+  // ============================================
+  // ROUTING TABLE (private)
+  // ============================================
 
-  /**
-   * Add a peer to the discovered list
-   */
   private addPeer(peer: DiscoveredPeer): void {
     if (peer.id === this.localPeerId) return
     if (this.discoveredPeers.size >= this.config.maxPeers) return
 
-    // Check if peer already exists
     const existing = this.discoveredPeers.get(peer.id)
     if (existing) {
-      // Update existing peer info
       existing.lastSeen = Date.now()
       existing.capabilities = peer.capabilities
       return
@@ -300,165 +299,74 @@ class PeerDiscoveryEngine {
 
     this.discoveredPeers.set(peer.id, peer)
     this.updateRoutingTable(peer)
-
-    // Notify listeners
     this.onPeerDiscovered.forEach((cb) => cb(peer))
 
-    logger.log("INFO", "PeerDiscovery", "Added peer:", [peer.id.substring(0, 16), "Total:", this.discoveredPeers.size])
+    logger.log("INFO", "PeerDiscovery", "Added peer:", [
+      peer.id.substring(0, 16),
+      "Total:",
+      this.discoveredPeers.size,
+    ])
   }
 
-  /**
-   * Update routing table with peer
-   */
   private updateRoutingTable(peer: DiscoveredPeer): void {
     if (!this.config.enableDHT) return
-
-    const distance = this.calculateDistance(this.localPeerId, peer.id)
-    const bucketIndex = this.getBucketIndex(distance)
-
-    const bucket = this.routingTable.get(bucketIndex) || []
-
-    // Check if peer already in bucket
-    const existingIndex = bucket.findIndex((e) => e.peerId === peer.id)
-    if (existingIndex >= 0) {
-      // Move to end (most recently seen)
-      const entry = bucket.splice(existingIndex, 1)[0]
-      entry.lastContact = Date.now()
-      entry.failureCount = 0
-      bucket.push(entry)
-    } else if (bucket.length < K_BUCKET_SIZE) {
-      // Add new entry
-      bucket.push({
-        peerId: peer.id,
-        distance,
-        lastContact: Date.now(),
-        failureCount: 0,
-      })
-    } else {
-      // Bucket full - evict least reliable peer
-      const leastReliable = bucket.reduce((min, entry) =>
-        entry.failureCount > min.failureCount || entry.lastContact < min.lastContact ? entry : min,
-      )
-
-      const idx = bucket.indexOf(leastReliable)
-      if (idx >= 0) {
-        bucket.splice(idx, 1)
-        bucket.push({
-          peerId: peer.id,
-          distance,
-          lastContact: Date.now(),
-          failureCount: 0,
-        })
-      }
-    }
-
-    this.routingTable.set(bucketIndex, bucket)
+    this.routingTable.upsert(this.localPeerId, peer.id)
   }
 
-  /**
-   * Calculate XOR distance between two peer IDs
-   */
-  private calculateDistance(id1: string, id2: string): number {
-    // XOR-based distance for Kademlia DHT
-    let distance = 0
-    const minLen = Math.min(id1.length, id2.length)
-
-    for (let i = 0; i < minLen; i++) {
-      const char1 = id1.charCodeAt(i)
-      const char2 = id2.charCodeAt(i)
-      distance = (distance << 8) | (char1 ^ char2)
-    }
-
-    return distance >>> 0 // Convert to unsigned 32-bit
-  }
-
-  /**
-   * Get bucket index for a distance
-   */
-  private getBucketIndex(distance: number): number {
-    if (distance === 0) return 0
-
-    // Count leading zeros to determine bucket
-    let index = 0
-    let temp = distance
-
-    while (temp > 0 && index < 255) {
-      temp = temp >>> 1
-      index++
-    }
-
-    return Math.min(index, 255)
-  }
-
-  /**
-   * Prune stale peers
-   */
   private pruneStale(): void {
     const now = Date.now()
-    const staleThreshold = PEER_TIMEOUT * 2
+    const staleThreshold = PEER_TIMEOUT_MS * STALE_MULTIPLIER
 
     for (const [peerId, peer] of this.discoveredPeers) {
       if (now - peer.lastSeen > staleThreshold) {
         this.discoveredPeers.delete(peerId)
         this.peerLatencyMap.delete(peerId)
         this.onPeerLost.forEach((cb) => cb(peerId))
-        logger.log("INFO", "PeerDiscovery", "Removed stale peer:", peerId.substring(0, 16))
+        logger.log(
+          "INFO",
+          "PeerDiscovery",
+          "Removed stale peer:",
+          peerId.substring(0, 16),
+        )
       }
     }
   }
 
-  /**
-   * Find closest peers to a target ID (Kademlia lookup)
-   */
-  findClosestPeers(targetId: string, count = 10): DiscoveredPeer[] {
-    const peers = Array.from(this.discoveredPeers.values())
+  // ============================================
+  // PUBLIC LOOKUPS
+  // ============================================
 
-    return peers
+  /** Kademlia closest-peer lookup. */
+  findClosestPeers(targetId: string, count = 10): DiscoveredPeer[] {
+    return Array.from(this.discoveredPeers.values())
       .map((peer) => ({
         peer,
-        distance: this.calculateDistance(targetId, peer.id),
+        distance: calculateDistance(targetId, peer.id),
       }))
       .sort((a, b) => a.distance - b.distance)
       .slice(0, count)
       .map((item) => item.peer)
   }
 
-  /**
-   * Find peers with specific capability
-   */
   findPeersWithCapability(capability: PeerCapability): DiscoveredPeer[] {
-    return Array.from(this.discoveredPeers.values()).filter((peer) => peer.capabilities.includes(capability))
+    return Array.from(this.discoveredPeers.values()).filter((peer) =>
+      peer.capabilities.includes(capability),
+    )
   }
 
-  /**
-   * Get all discovered peers
-   */
   getPeers(): DiscoveredPeer[] {
     return Array.from(this.discoveredPeers.values())
   }
 
-  /**
-   * Get peer by ID
-   */
   getPeer(peerId: string): DiscoveredPeer | undefined {
     return this.discoveredPeers.get(peerId)
   }
 
-  /**
-   * Get discovery statistics
-   */
-  getStats(): {
-    totalPeers: number
-    activePeers: number
-    connectedPeers: number
-    capabilities: Record<PeerCapability, number>
-    averageLatency: number
-    averageReputation: number
-  } {
+  getStats(): PeerDiscoveryStats {
     const peers = Array.from(this.discoveredPeers.values())
     const now = Date.now()
 
-    const activePeers = peers.filter((p) => now - p.lastSeen < PEER_TIMEOUT)
+    const activePeers = peers.filter((p) => now - p.lastSeen < PEER_TIMEOUT_MS)
     const connectedPeers = sgnProtocolEngine.getConnectedPeers().length
 
     const capabilities: Record<PeerCapability, number> = {
@@ -468,7 +376,6 @@ class PeerDiscoveryEngine {
       bridge: 0,
       validator: 0,
     }
-
     for (const peer of peers) {
       for (const cap of peer.capabilities) {
         capabilities[cap]++
@@ -476,9 +383,13 @@ class PeerDiscoveryEngine {
     }
 
     const avgLatency =
-      activePeers.length > 0 ? activePeers.reduce((sum, p) => sum + p.latency, 0) / activePeers.length : 0
-
-    const avgReputation = peers.length > 0 ? peers.reduce((sum, p) => sum + p.reputation, 0) / peers.length : 0
+      activePeers.length > 0
+        ? activePeers.reduce((sum, p) => sum + p.latency, 0) / activePeers.length
+        : 0
+    const avgReputation =
+      peers.length > 0
+        ? peers.reduce((sum, p) => sum + p.reputation, 0) / peers.length
+        : 0
 
     return {
       totalPeers: peers.length,
@@ -490,9 +401,10 @@ class PeerDiscoveryEngine {
     }
   }
 
-  /**
-   * Subscribe to peer discovered events
-   */
+  // ============================================
+  // SUBSCRIPTIONS
+  // ============================================
+
   onDiscover(callback: (peer: DiscoveredPeer) => void): () => void {
     this.onPeerDiscovered.push(callback)
     return () => {
@@ -501,9 +413,6 @@ class PeerDiscoveryEngine {
     }
   }
 
-  /**
-   * Subscribe to peer lost events
-   */
   onLost(callback: (peerId: string) => void): () => void {
     this.onPeerLost.push(callback)
     return () => {
@@ -512,13 +421,20 @@ class PeerDiscoveryEngine {
     }
   }
 
-  async addBootstrapPeer(peerId: string, capabilities: PeerCapability[] = ["relay"]): Promise<void> {
+  // ============================================
+  // BOOTSTRAP
+  // ============================================
+
+  async addBootstrapPeer(
+    peerId: string,
+    capabilities: PeerCapability[] = ["relay"],
+  ): Promise<void> {
     const peer: DiscoveredPeer = {
       id: peerId,
       publicKey: "",
       address: `peer://${peerId.substring(0, 16)}`,
       port: 0,
-      reputation: 75,
+      reputation: REPUTATION_BOOTSTRAP,
       lastSeen: Date.now(),
       latency: 0,
       capabilities,
@@ -527,14 +443,18 @@ class PeerDiscoveryEngine {
 
     this.addPeer(peer)
 
-    // Try to establish connection
     try {
       await sgnProtocolEngine.connectToPeer(peerId)
     } catch (error) {
-      logger.log("WARN", "PeerDiscovery", "Failed to connect to bootstrap peer:", error)
+      logger.log(
+        "WARN",
+        "PeerDiscovery",
+        "Failed to connect to bootstrap peer:",
+        error,
+      )
     }
   }
 }
 
-// Singleton instance
+/** Process-wide singleton. */
 export const peerDiscovery = new PeerDiscoveryEngine()

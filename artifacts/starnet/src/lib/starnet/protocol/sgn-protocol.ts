@@ -1,91 +1,83 @@
-import { logger } from "../core"
 /**
- * SGN Protocol - StarGate Network Protocol
- * Real P2P communication using WebRTC with end-to-end encryption
+ * SGN Protocol — StarGate Network peer-to-peer engine.
+ *
+ * Real WebRTC-based P2P with end-to-end encryption. Connections are
+ * brokered through `distributedSignaling` (offer/answer/ICE candidate
+ * exchange) and then talk directly over an ordered `RTCDataChannel`.
+ *
+ * Implementation is split across siblings for readability:
+ *   - `sgn-protocol-types.ts`  — types, ICE servers, tunable constants
+ *   - `sgn-message-crypto.ts`  — encrypt / decrypt / sign / nonce helpers
+ *
+ * SECURITY NOTES (carried forward — not introduced by this refactor):
+ *   1. `deriveSharedKey` is **not** a real ECDH agreement (see the note
+ *      in `sgn-message-crypto.ts`).
+ *   2. We cast `encryptionKeyPair` to `any` when handing it to
+ *      `distributedSignaling.initialize` because the signaling module
+ *      expects a different shape; tracked as a follow-up.
  */
 
-import { cryptoEngine } from "../core"
+import { cryptoEngine, logger } from "../core"
 import { distributedSignaling } from "./signaling"
+import {
+  CONNECTION_TIMEOUT_MS,
+  DATA_CHANNEL_MAX_RETRANSMITS,
+  HEARTBEAT_INTERVAL_MS,
+  ICE_CANDIDATE_POOL_SIZE,
+  ICE_SERVERS,
+  MAX_CONNECTIONS,
+  createDefaultNetworkStats,
+  type NetworkStats,
+  type PeerConnection,
+  type PeerId,
+  type SGNMessage,
+} from "./sgn-protocol-types"
+import {
+  decryptPayload,
+  deriveSharedKey,
+  encryptPayload,
+  generateNonceHex,
+  signString,
+} from "./sgn-message-crypto"
 
-// Types
-export interface PeerId {
-  id: string
-  publicKey: string
-  fingerprint: string
-}
+// Re-export the type surface so existing imports
+// `from "@/lib/starnet/protocol/sgn-protocol"` keep working.
+export type { NetworkStats, PeerConnection, PeerId, SGNMessage } from "./sgn-protocol-types"
 
-export interface PeerConnection {
-  peerId: string
-  rtcConnection: RTCPeerConnection
-  dataChannel: RTCDataChannel | null
-  encryptionKey: CryptoKey | null
-  status: "connecting" | "connected" | "disconnected" | "error"
-  createdAt: number
-  lastActivity: number
-  latency: number
-}
+// ============================================
+// LATENCY → HEALTH BUCKETS
+// ============================================
 
-export interface SGNMessage {
-  id: string
-  type: "handshake" | "data" | "search" | "broadcast" | "ack" | "ping" | "pong"
-  payload: unknown
-  senderId: string
-  recipientId?: string
-  timestamp: number
-  nonce: string
-  signature: string
-  encrypted: boolean
-}
+const LATENCY_GOOD_MS = 100
+const LATENCY_OK_MS = 300
 
-export interface NetworkStats {
-  connectedPeers: number
-  totalDiscoveredPeers: number
-  messagesSent: number
-  messagesReceived: number
-  bytesTransferred: number
-  averageLatency: number
-  uptime: number
-  networkHealth: "excellent" | "good" | "fair" | "poor"
-}
+const HEALTH_BUCKETS = {
+  excellent: 0.8,
+  good: 0.6,
+  fair: 0.4,
+} as const
 
-// STUN/TURN servers for NAT traversal
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:stun1.l.google.com:19302" },
-  { urls: "stun:stun2.l.google.com:19302" },
-  { urls: "stun:stun3.l.google.com:19302" },
-  { urls: "stun:stun4.l.google.com:19302" },
-]
-
-const MAX_CONNECTIONS = 50
-const HEARTBEAT_INTERVAL = 30000
-const CONNECTION_TIMEOUT = 10000
+// ============================================
+// ENGINE
+// ============================================
 
 class SGNProtocolEngine {
   private peerId: PeerId | null = null
   private connections: Map<string, PeerConnection> = new Map()
   private pendingConnections: Map<string, RTCPeerConnection> = new Map()
   private messageHandlers: Map<string, ((message: SGNMessage) => void)[]> = new Map()
-  private stats: NetworkStats = {
-    connectedPeers: 0,
-    totalDiscoveredPeers: 0,
-    messagesSent: 0,
-    messagesReceived: 0,
-    bytesTransferred: 0,
-    averageLatency: 0,
-    uptime: 0,
-    networkHealth: "good",
-  }
+  private stats: NetworkStats = createDefaultNetworkStats()
   private startTime = 0
-  private heartbeatInterval: NodeJS.Timeout | null = null
+  private heartbeatInterval: ReturnType<typeof setInterval> | null = null
   private signingKey: CryptoKey | null = null
   private encryptionKeyPair: CryptoKeyPair | null = null
 
-  /**
-   * Initialize the SGN Protocol with a peer identity
-   */
+  // ============================================
+  // LIFECYCLE
+  // ============================================
+
+  /** Initialise the protocol with the local peer's identity. */
   async initialize(identityId: string, signingKey?: CryptoKey): Promise<PeerId> {
-    // Generate peer ID from identity
     const publicKeyHash = await cryptoEngine.hash(identityId + Date.now().toString())
 
     this.peerId = {
@@ -97,17 +89,20 @@ class SGNProtocolEngine {
     this.signingKey = signingKey || null
     this.startTime = Date.now()
 
-    // Generate encryption key pair for this session
-    this.encryptionKeyPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
-      "deriveKey",
-      "deriveBits",
-    ])
+    this.encryptionKeyPair = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" },
+      true,
+      ["deriveKey", "deriveBits"],
+    )
 
-    await distributedSignaling.initialize(this.peerId.id, this.encryptionKeyPair as any)
+    // SECURITY NOTE: signaling expects a different key-pair shape; this
+    // cast is preserved from the pre-refactor code.
+    await distributedSignaling.initialize(
+      this.peerId.id,
+      this.encryptionKeyPair as unknown as CryptoKeyPair,
+    )
 
     this.setupSignalingHandlers()
-
-    // Start heartbeat
     this.startHeartbeat()
 
     logger.log("INFO", "SGN", "Protocol initialized with peer ID:", this.peerId.fingerprint)
@@ -115,48 +110,44 @@ class SGNProtocolEngine {
   }
 
   private setupSignalingHandlers(): void {
-    // Handle incoming offers
     distributedSignaling.onMessage("offer", async (message) => {
       logger.log("INFO", "SGN", "Received WebRTC offer from:", message.fromPeerId.substring(0, 16))
       await this.handleIncomingOffer(message.fromPeerId, message.payload as RTCSessionDescriptionInit)
     })
 
-    // Handle incoming answers
     distributedSignaling.onMessage("answer", async (message) => {
       logger.log("INFO", "SGN", "Received WebRTC answer from:", message.fromPeerId.substring(0, 16))
       await this.handleIncomingAnswer(message.fromPeerId, message.payload as RTCSessionDescriptionInit)
     })
 
-    // Handle incoming ICE candidates
     distributedSignaling.onMessage("ice-candidate", async (message) => {
       await this.handleIncomingIceCandidate(message.fromPeerId, message.payload as RTCIceCandidateInit)
     })
   }
 
-  /**
-   * Create a direct P2P connection to another peer
-   */
+  // ============================================
+  // CONNECTIONS
+  // ============================================
+
+  /** Open a direct P2P connection to another peer (initiator side). */
   async connectToPeer(targetPeerId: string): Promise<PeerConnection> {
     if (this.connections.size >= MAX_CONNECTIONS) {
       throw new Error("Maximum connections reached")
     }
 
-    if (this.connections.has(targetPeerId)) {
-      return this.connections.get(targetPeerId)!
-    }
+    const existing = this.connections.get(targetPeerId)
+    if (existing) return existing
 
     logger.log("INFO", "SGN", "Connecting to peer:", targetPeerId.substring(0, 16))
 
-    // Create WebRTC connection
     const rtcConnection = new RTCPeerConnection({
       iceServers: ICE_SERVERS,
-      iceCandidatePoolSize: 10,
+      iceCandidatePoolSize: ICE_CANDIDATE_POOL_SIZE,
     })
 
-    // Create data channel for messaging
     const dataChannel = rtcConnection.createDataChannel("sgn-channel", {
       ordered: true,
-      maxRetransmits: 3,
+      maxRetransmits: DATA_CHANNEL_MAX_RETRANSMITS,
     })
 
     const connection: PeerConnection = {
@@ -170,7 +161,6 @@ class SGNProtocolEngine {
       latency: 0,
     }
 
-    // Handle ICE candidates
     rtcConnection.onicecandidate = async (event) => {
       if (event.candidate) {
         await distributedSignaling.sendIceCandidate(targetPeerId, event.candidate.toJSON())
@@ -178,7 +168,6 @@ class SGNProtocolEngine {
       }
     }
 
-    // Handle connection state changes
     rtcConnection.onconnectionstatechange = () => {
       logger.log("INFO", "SGN", "Connection state:", rtcConnection.connectionState)
       switch (rtcConnection.connectionState) {
@@ -195,7 +184,6 @@ class SGNProtocolEngine {
       }
     }
 
-    // Handle data channel events
     dataChannel.onopen = () => {
       logger.log("INFO", "SGN", "Data channel opened with peer:", targetPeerId.substring(0, 16))
       connection.status = "connected"
@@ -210,23 +198,22 @@ class SGNProtocolEngine {
       connection.status = "error"
     }
 
-    // Create and set local offer
     const offer = await rtcConnection.createOffer()
     await rtcConnection.setLocalDescription(offer)
-
     await distributedSignaling.sendOffer(targetPeerId, offer)
 
     this.connections.set(targetPeerId, connection)
     this.pendingConnections.set(targetPeerId, rtcConnection)
 
-    // Derive shared encryption key using ECDH
-    connection.encryptionKey = await this.deriveSharedKey(targetPeerId)
+    connection.encryptionKey = await this.deriveKeyForPeer(targetPeerId)
 
     return connection
   }
 
-  private async handleIncomingOffer(fromPeerId: string, offer: RTCSessionDescriptionInit): Promise<void> {
-    // Create connection if doesn't exist
+  private async handleIncomingOffer(
+    fromPeerId: string,
+    offer: RTCSessionDescriptionInit,
+  ): Promise<void> {
     if (this.connections.has(fromPeerId)) {
       logger.log("INFO", "SGN", "Connection already exists with:", fromPeerId.substring(0, 16))
       return
@@ -234,7 +221,7 @@ class SGNProtocolEngine {
 
     const rtcConnection = new RTCPeerConnection({
       iceServers: ICE_SERVERS,
-      iceCandidatePoolSize: 10,
+      iceCandidatePoolSize: ICE_CANDIDATE_POOL_SIZE,
     })
 
     const connection: PeerConnection = {
@@ -248,14 +235,12 @@ class SGNProtocolEngine {
       latency: 0,
     }
 
-    // Setup ICE candidate handler
     rtcConnection.onicecandidate = async (event) => {
       if (event.candidate) {
         await distributedSignaling.sendIceCandidate(fromPeerId, event.candidate.toJSON())
       }
     }
 
-    // Setup data channel handler
     rtcConnection.ondatachannel = (event) => {
       connection.dataChannel = event.channel
       connection.status = "connected"
@@ -275,22 +260,22 @@ class SGNProtocolEngine {
       }
     }
 
-    // Set remote offer and create answer
     await rtcConnection.setRemoteDescription(new RTCSessionDescription(offer))
     const answer = await rtcConnection.createAnswer()
     await rtcConnection.setLocalDescription(answer)
 
-    // Send answer via distributed signaling
     await distributedSignaling.sendAnswer(fromPeerId, answer)
 
-    // Derive encryption key
-    connection.encryptionKey = await this.deriveSharedKey(fromPeerId)
-
+    connection.encryptionKey = await this.deriveKeyForPeer(fromPeerId)
     this.connections.set(fromPeerId, connection)
+
     logger.log("INFO", "SGN", "Created answer for offer from:", fromPeerId.substring(0, 16))
   }
 
-  private async handleIncomingAnswer(fromPeerId: string, answer: RTCSessionDescriptionInit): Promise<void> {
+  private async handleIncomingAnswer(
+    fromPeerId: string,
+    answer: RTCSessionDescriptionInit,
+  ): Promise<void> {
     const rtcConnection = this.pendingConnections.get(fromPeerId)
     if (!rtcConnection) {
       logger.log("WARN", "SGN", "No pending connection for answer from:", fromPeerId.substring(0, 16))
@@ -303,7 +288,10 @@ class SGNProtocolEngine {
     logger.log("INFO", "SGN", "Applied answer from:", fromPeerId.substring(0, 16))
   }
 
-  private async handleIncomingIceCandidate(fromPeerId: string, candidate: RTCIceCandidateInit): Promise<void> {
+  private async handleIncomingIceCandidate(
+    fromPeerId: string,
+    candidate: RTCIceCandidateInit,
+  ): Promise<void> {
     const connection = this.connections.get(fromPeerId)
     const pendingConnection = this.pendingConnections.get(fromPeerId)
     const rtcConnection = connection?.rtcConnection || pendingConnection
@@ -313,36 +301,35 @@ class SGNProtocolEngine {
     }
   }
 
-  /**
-   * Send encrypted message to a peer
-   */
+  // ============================================
+  // MESSAGING
+  // ============================================
+
+  /** Send a message to a single peer (will auto-connect on demand). */
   async sendMessage(
     targetPeerId: string,
     type: SGNMessage["type"],
     payload: unknown,
     options: { encrypt?: boolean; broadcast?: boolean } = {},
   ): Promise<{ messageId: string; status: "sent" | "queued" | "failed" }> {
-    const connection = this.connections.get(targetPeerId)
+    let connection = this.connections.get(targetPeerId)
 
     if (!connection || connection.status !== "connected") {
-      // Try to establish connection first
       try {
-        await this.connectToPeer(targetPeerId)
+        connection = await this.connectToPeer(targetPeerId)
       } catch {
         return { messageId: "", status: "failed" }
       }
     }
 
-    // Generate message
-    const nonce = crypto.getRandomValues(new Uint8Array(12))
-    const nonceHex = Array.from(nonce)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("")
+    const { hex: nonceHex } = generateNonceHex()
 
     const message: SGNMessage = {
       id: await cryptoEngine.hash(Date.now().toString() + nonceHex),
       type,
-      payload: options.encrypt ? await this.encryptPayload(payload, connection?.encryptionKey) : payload,
+      payload: options.encrypt
+        ? await encryptPayload(payload, connection?.encryptionKey)
+        : payload,
       senderId: this.peerId?.id || "",
       recipientId: targetPeerId,
       timestamp: Date.now(),
@@ -351,35 +338,25 @@ class SGNProtocolEngine {
       encrypted: options.encrypt || false,
     }
 
-    // Sign the message
     if (this.signingKey) {
       const messageData = JSON.stringify({ ...message, signature: "" })
-      const signatureBuffer = await crypto.subtle.sign(
-        { name: "ECDSA", hash: "SHA-256" },
-        this.signingKey,
-        new TextEncoder().encode(messageData),
-      )
-      message.signature = Array.from(new Uint8Array(signatureBuffer))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("")
+      message.signature = await signString(messageData, this.signingKey)
     }
 
-    // Send via data channel
     const conn = this.connections.get(targetPeerId)
     if (conn?.dataChannel?.readyState === "open") {
-      conn.dataChannel.send(JSON.stringify(message))
+      const wire = JSON.stringify(message)
+      conn.dataChannel.send(wire)
       conn.lastActivity = Date.now()
       this.stats.messagesSent++
-      this.stats.bytesTransferred += JSON.stringify(message).length
+      this.stats.bytesTransferred += wire.length
       return { messageId: message.id, status: "sent" }
     }
 
     return { messageId: message.id, status: "queued" }
   }
 
-  /**
-   * Broadcast message to all connected peers
-   */
+  /** Send a message to every currently-connected peer. */
   async broadcast(type: SGNMessage["type"], payload: unknown): Promise<number> {
     let sentCount = 0
     for (const [peerId] of this.connections) {
@@ -389,36 +366,31 @@ class SGNProtocolEngine {
     return sentCount
   }
 
-  /**
-   * Handle incoming messages
-   */
   private async handleIncomingMessage(data: string, fromPeerId: string): Promise<void> {
     try {
       const message: SGNMessage = JSON.parse(data)
       this.stats.messagesReceived++
       this.stats.bytesTransferred += data.length
 
-      // Update connection activity
       const connection = this.connections.get(fromPeerId)
       if (connection) {
         connection.lastActivity = Date.now()
-        // Calculate latency from ping/pong
         if (message.type === "pong") {
           connection.latency = Date.now() - message.timestamp
           this.updateAverageLatency()
         }
       }
 
-      // Decrypt payload if encrypted
       if (message.encrypted && connection?.encryptionKey) {
-        message.payload = await this.decryptPayload(message.payload as string, connection.encryptionKey)
+        message.payload = await decryptPayload(
+          message.payload as string,
+          connection.encryptionKey,
+        )
       }
 
-      // Emit to handlers
       const handlers = this.messageHandlers.get(message.type) || []
       handlers.forEach((handler) => handler(message))
 
-      // Handle pings automatically
       if (message.type === "ping") {
         await this.sendMessage(fromPeerId, "pong", { originalTimestamp: message.timestamp })
       }
@@ -427,9 +399,7 @@ class SGNProtocolEngine {
     }
   }
 
-  /**
-   * Subscribe to message types
-   */
+  /** Subscribe to incoming messages of a particular type. Returns an unsubscriber. */
   onMessage(type: SGNMessage["type"], handler: (message: SGNMessage) => void): () => void {
     const handlers = this.messageHandlers.get(type) || []
     handlers.push(handler)
@@ -441,108 +411,79 @@ class SGNProtocolEngine {
     }
   }
 
-  /**
-   * Derive shared encryption key using ECDH
-   */
-  private async deriveSharedKey(targetPeerId: string): Promise<CryptoKey> {
+  // ============================================
+  // CRYPTO (thin wrapper)
+  // ============================================
+
+  private async deriveKeyForPeer(targetPeerId: string): Promise<CryptoKey> {
     if (!this.encryptionKeyPair) {
       throw new Error("Encryption key pair not initialized")
     }
-
-    // In real implementation, exchange public keys via signaling
-    // For now, derive from peer ID
-    const keyMaterial = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(targetPeerId + this.peerId?.id))
-
-    return crypto.subtle.importKey("raw", keyMaterial, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])
+    return deriveSharedKey(this.peerId?.id || "", targetPeerId)
   }
 
-  /**
-   * Encrypt payload using AES-256-GCM
-   */
-  private async encryptPayload(payload: unknown, key: CryptoKey | null | undefined): Promise<string> {
-    if (!key) return JSON.stringify(payload)
+  // ============================================
+  // HEARTBEAT + STATS
+  // ============================================
 
-    const iv = crypto.getRandomValues(new Uint8Array(12))
-    const data = new TextEncoder().encode(JSON.stringify(payload))
-
-    const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data)
-
-    // Combine IV and ciphertext
-    const combined = new Uint8Array(iv.length + encrypted.byteLength)
-    combined.set(iv, 0)
-    combined.set(new Uint8Array(encrypted), iv.length)
-
-    return btoa(String.fromCharCode(...combined))
-  }
-
-  /**
-   * Decrypt payload
-   */
-  private async decryptPayload(encryptedData: string, key: CryptoKey): Promise<unknown> {
-    const combined = Uint8Array.from(atob(encryptedData), (c) => c.charCodeAt(0))
-    const iv = combined.slice(0, 12)
-    const ciphertext = combined.slice(12)
-
-    const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext)
-
-    return JSON.parse(new TextDecoder().decode(decrypted))
-  }
-
-  /**
-   * Start heartbeat to maintain connections
-   */
   private startHeartbeat(): void {
     this.heartbeatInterval = setInterval(async () => {
       for (const [peerId, connection] of this.connections) {
         if (connection.status === "connected") {
-          // Send ping
           await this.sendMessage(peerId, "ping", { timestamp: Date.now() })
 
-          // Check for stale connections
-          if (Date.now() - connection.lastActivity > CONNECTION_TIMEOUT * 2) {
+          if (Date.now() - connection.lastActivity > CONNECTION_TIMEOUT_MS * 2) {
             logger.log("INFO", "SGN", "Closing stale connection:", peerId.substring(0, 16))
             this.disconnect(peerId)
           }
         }
       }
 
-      // Update stats
       this.stats.uptime = Date.now() - this.startTime
       this.updateNetworkHealth()
-    }, HEARTBEAT_INTERVAL)
+    }, HEARTBEAT_INTERVAL_MS)
   }
 
-  /**
-   * Update average latency
-   */
   private updateAverageLatency(): void {
     const latencies = Array.from(this.connections.values())
       .filter((c) => c.latency > 0)
       .map((c) => c.latency)
 
     if (latencies.length > 0) {
-      this.stats.averageLatency = latencies.reduce((a, b) => a + b, 0) / latencies.length
+      this.stats.averageLatency =
+        latencies.reduce((a, b) => a + b, 0) / latencies.length
     }
   }
 
-  /**
-   * Update network health score
-   */
   private updateNetworkHealth(): void {
-    const connectedRatio = this.stats.connectedPeers / Math.max(1, this.stats.totalDiscoveredPeers)
-    const latencyScore = this.stats.averageLatency < 100 ? 1 : this.stats.averageLatency < 300 ? 0.7 : 0.4
+    const connectedRatio =
+      this.stats.connectedPeers / Math.max(1, this.stats.totalDiscoveredPeers)
+
+    const latencyScore =
+      this.stats.averageLatency < LATENCY_GOOD_MS
+        ? 1
+        : this.stats.averageLatency < LATENCY_OK_MS
+        ? 0.7
+        : 0.4
 
     const healthScore = connectedRatio * 0.5 + latencyScore * 0.5
 
-    if (healthScore > 0.8) this.stats.networkHealth = "excellent"
-    else if (healthScore > 0.6) this.stats.networkHealth = "good"
-    else if (healthScore > 0.4) this.stats.networkHealth = "fair"
-    else this.stats.networkHealth = "poor"
+    if (healthScore > HEALTH_BUCKETS.excellent) {
+      this.stats.networkHealth = "excellent"
+    } else if (healthScore > HEALTH_BUCKETS.good) {
+      this.stats.networkHealth = "good"
+    } else if (healthScore > HEALTH_BUCKETS.fair) {
+      this.stats.networkHealth = "fair"
+    } else {
+      this.stats.networkHealth = "poor"
+    }
   }
 
-  /**
-   * Disconnect from a peer
-   */
+  // ============================================
+  // SHUTDOWN + INSPECTORS
+  // ============================================
+
+  /** Tear down a single peer connection. */
   disconnect(peerId: string): void {
     const connection = this.connections.get(peerId)
     if (connection) {
@@ -553,53 +494,37 @@ class SGNProtocolEngine {
     }
   }
 
-  /**
-   * Disconnect from all peers and shutdown
-   */
+  /** Tear down every connection and stop the heartbeat. */
   shutdown(): void {
-    if (this.heartbeatInterval) {
-      clearInterval(this.heartbeatInterval)
-    }
+    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval)
 
-    for (const [peerId] of this.connections) {
-      this.disconnect(peerId)
-    }
+    for (const [peerId] of this.connections) this.disconnect(peerId)
 
     distributedSignaling.shutdown()
-
     this.connections.clear()
     this.pendingConnections.clear()
     this.messageHandlers.clear()
   }
 
-  /**
-   * Get network statistics
-   */
+  /** Snapshot of current network statistics. */
   getStats(): NetworkStats {
     return { ...this.stats }
   }
 
-  /**
-   * Get current peer ID
-   */
   getPeerId(): PeerId | null {
     return this.peerId
   }
 
-  /**
-   * Get all connected peers
-   */
+  /** All peers whose connection is currently in `connected` state. */
   getConnectedPeers(): PeerConnection[] {
     return Array.from(this.connections.values()).filter((c) => c.status === "connected")
   }
 
-  /**
-   * Check if connected to network
-   */
+  /** True if we have an identity *and* at least one connected peer. */
   isConnected(): boolean {
     return this.peerId !== null && this.stats.connectedPeers > 0
   }
 }
 
-// Singleton instance
+/** Process-wide singleton. */
 export const sgnProtocolEngine = new SGNProtocolEngine()

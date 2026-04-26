@@ -1,164 +1,111 @@
 /**
- * Smart Search Engine
- * Intelligent search with intent analysis, value filtering, and reputation ranking
+ * Modern Smart Search Engine — bilingual search across the local
+ * distributed DAG, the P2P network, and (optionally) the Web2 gateway.
+ * Results pass through `valueEngine` (SVP) and are ranked by a weighted
+ * blend of relevance / reputation / flow / recency.
+ *
+ * NOTE: a parallel legacy stack lives in `search/engine.ts`. Both ship
+ * side-by-side. The public `lib/starnet/index.ts` barrel re-exports
+ * **this** modern engine.
+ *
+ * Implementation is split across siblings for readability:
+ *   - `smart-search-types.ts`     — type contracts
+ *   - `smart-search-patterns.ts`  — bilingual intent + category data
+ *   - `smart-search-builtin.ts`   — built-in StarNet apps factory
  */
 
 import { distributedDAG, type DAGNode } from "../storage/distributed-dag"
 import { valueEngine } from "../values/value-engine"
 
-// Types
-export type SearchIntent = "informational" | "navigational" | "social" | "commercial" | "transactional" | "generic"
+import type {
+  ExtractedEntity,
+  SearchIntent,
+  SearchOptions,
+  SearchQuery,
+  SearchResponse,
+  SearchResult,
+} from "./smart-search-types"
+import {
+  CATEGORY_PATTERNS,
+  INTENT_PATTERNS,
+  MIN_KEYWORD_LENGTH,
+  STOP_WORDS,
+} from "./smart-search-patterns"
+import { getBuiltInApps, type BuiltInApp } from "./smart-search-builtin"
 
-export interface SearchQuery {
-  raw: string
-  cleaned: string
-  intent: SearchIntent
-  confidence: number
-  entities: ExtractedEntity[]
-  category: string
-  keywords: string[]
+// Re-export the type surface so existing imports
+// `from "@/lib/starnet/search/smart-search"` keep working.
+export type {
+  ExtractedEntity,
+  SearchIntent,
+  SearchOptions,
+  SearchQuery,
+  SearchResponse,
+  SearchResult,
+} from "./smart-search-types"
+
+// ============================================
+// CONSTANTS
+// ============================================
+
+const DEFAULT_SEARCH_OPTIONS: SearchOptions = {
+  searchLocal: true,
+  searchNetwork: true,
+  includeWeb2: false,
+  maxResults: 20,
+  minReputationScore: 0,
+  minFlowScore: 0,
+  sortBy: "relevance",
 }
 
-export interface ExtractedEntity {
-  type: "person" | "place" | "organization" | "topic" | "app" | "service"
-  value: string
-  confidence: number
-}
+const CACHE_TTL_MS = 5 * 60 * 1000
+const HISTORY_LIMIT = 50
+const RELEVANCE_THRESHOLD = 0.1
+const GENERIC_CONFIDENCE_FLOOR = 0.3
 
-export interface SearchResult {
-  id: string
-  title: string
-  description: string
-  url: string
-  type: "app" | "content" | "person" | "service" | "web2"
-  author?: {
-    id: string
-    name: string
-    reputation: number
-    flow: number
-  }
-  relevanceScore: number
-  reputationScore: number
-  flowScore: number
-  finalScore: number
-  source: "local" | "network" | "web2-gateway"
-  metadata: Record<string, unknown>
-  warnings?: string[]
-  timestamp: number
-}
+const RANK_WEIGHTS = {
+  relevance: 0.4,
+  reputation: 0.3,
+  flow: 0.2,
+  recency: 0.1,
+} as const
 
-export interface SearchOptions {
-  searchLocal?: boolean
-  searchNetwork?: boolean
-  includeWeb2?: boolean
-  maxResults?: number
-  minReputationScore?: number
-  minFlowScore?: number
-  userValues?: Record<string, boolean>
-  sortBy?: "relevance" | "reputation" | "flow" | "time"
-}
+const RECENCY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000 // 30 days
+const MIN_VALUE_SCORE_FOR_DEMOTED_RESULT = 50
 
-export interface SearchResponse {
-  results: SearchResult[]
-  query: SearchQuery
-  totalFound: number
-  sources: {
-    local: number
-    network: number
-    web2: number
-  }
-  processingTime: number
-  privacyNote: string
-}
+const PRIVACY_NOTE = "بحثك لم يُسجّل ولم يُتتبع - StarNet يحمي خصوصيتك"
 
-// Intent patterns for analysis
-const INTENT_PATTERNS: Record<SearchIntent, { keywords: string[]; priority: number }> = {
-  informational: {
-    keywords: ["ما", "كيف", "لماذا", "شرح", "تعريف", "what", "how", "why", "explain", "definition"],
-    priority: 0.7,
-  },
-  navigational: {
-    keywords: ["تطبيق", "برنامج", "أداة", "خدمة", "موقع", "app", "tool", "service", "site"],
-    priority: 0.8,
-  },
-  social: {
-    keywords: ["شخص", "مستخدم", "مطور", "كاتب", "فريق", "person", "user", "developer", "author", "team"],
-    priority: 0.6,
-  },
-  commercial: {
-    keywords: ["سعر", "شراء", "بيع", "عرض", "تكلفة", "price", "buy", "sell", "offer", "cost"],
-    priority: 0.5,
-  },
-  transactional: {
-    keywords: ["تحميل", "تنزيل", "تثبيت", "فتح", "download", "install", "open", "get"],
-    priority: 0.75,
-  },
-  generic: {
-    keywords: [],
-    priority: 0.3,
-  },
-}
-
-// Category patterns
-const CATEGORY_PATTERNS: Record<string, string[]> = {
-  technology: ["برمجة", "كود", "تطبيق", "ويب", "programming", "code", "app", "web", "software"],
-  health: ["صحة", "طب", "مرض", "علاج", "health", "medicine", "disease", "treatment"],
-  education: ["تعليم", "دراسة", "كورس", "تدريب", "education", "study", "course", "training"],
-  entertainment: ["فيلم", "موسيقى", "لعبة", "ترفيه", "movie", "music", "game", "entertainment"],
-  communication: ["رسائل", "دردشة", "تواصل", "messages", "chat", "communication"],
-  security: ["أمان", "حماية", "تشفير", "خصوصية", "security", "protection", "encryption", "privacy"],
-  finance: ["مال", "تحويل", "دفع", "money", "transfer", "payment", "wallet"],
-}
+// ============================================
+// ENGINE
+// ============================================
 
 class SmartSearchEngine {
   private searchHistory: SearchQuery[] = []
   private resultCache: Map<string, SearchResponse> = new Map()
-  private cacheTimeout = 5 * 60 * 1000 // 5 minutes
 
-  /**
-   * Perform intelligent search
-   */
+  /** Perform an intelligent search across all enabled sources. */
   async search(rawQuery: string, options: SearchOptions = {}): Promise<SearchResponse> {
     const startTime = performance.now()
+    const opts: SearchOptions = { ...DEFAULT_SEARCH_OPTIONS, ...options }
 
-    // Default options
-    const opts: SearchOptions = {
-      searchLocal: true,
-      searchNetwork: true,
-      includeWeb2: false,
-      maxResults: 20,
-      minReputationScore: 0,
-      minFlowScore: 0,
-      sortBy: "relevance",
-      ...options,
-    }
-
-    // Check cache
     const cacheKey = this.getCacheKey(rawQuery, opts)
     const cached = this.resultCache.get(cacheKey)
-    if (cached && Date.now() - cached.processingTime < this.cacheTimeout) {
+    if (cached && Date.now() - cached.processingTime < CACHE_TTL_MS) {
       return cached
     }
 
-    // Analyze query
     const query = await this.analyzeQuery(rawQuery)
     this.searchHistory.push(query)
 
-    // Search in parallel from all sources
     const [localResults, networkResults, web2Results] = await Promise.all([
       opts.searchLocal ? this.searchLocal(query) : [],
       opts.searchNetwork ? this.searchNetwork(query) : [],
       opts.includeWeb2 ? this.searchWeb2Gateway(query) : [],
     ])
 
-    // Merge and rank results
     const merged = [...localResults, ...networkResults, ...web2Results]
-    const ranked = this.rankResults(merged, query, opts)
-
-    // Apply value filtering
-    const filtered = await this.applyValueFilters(ranked, opts.userValues)
-
-    // Limit results
+    const ranked = this.rankResults(merged, opts)
+    const filtered = await this.applyValueFilters(ranked)
     const limited = filtered.slice(0, opts.maxResults)
 
     const response: SearchResponse = {
@@ -171,23 +118,18 @@ class SmartSearchEngine {
         web2: web2Results.length,
       },
       processingTime: performance.now() - startTime,
-      privacyNote: "بحثك لم يُسجّل ولم يُتتبع - StarNet يحمي خصوصيتك",
+      privacyNote: PRIVACY_NOTE,
     }
 
-    // Cache response
     this.resultCache.set(cacheKey, response)
-
     return response
   }
 
-  /**
-   * Analyze query to understand intent
-   */
+  /** Classify a free-text query into intent + category + keywords. */
   async analyzeQuery(rawQuery: string): Promise<SearchQuery> {
     const cleaned = rawQuery.toLowerCase().trim()
     const words = cleaned.split(/\s+/)
 
-    // Determine intent
     let bestIntent: SearchIntent = "generic"
     let bestConfidence = 0
 
@@ -199,7 +141,10 @@ class SmartSearchEngine {
         }
       }
 
-      const score = pattern.keywords.length > 0 ? (matches / pattern.keywords.length) * pattern.priority : 0
+      const score =
+        pattern.keywords.length > 0
+          ? (matches / pattern.keywords.length) * pattern.priority
+          : 0
 
       if (score > bestConfidence) {
         bestConfidence = score
@@ -207,58 +152,37 @@ class SmartSearchEngine {
       }
     }
 
-    // Extract entities
-    const entities = this.extractEntities(cleaned)
-
-    // Determine category
-    const category = this.categorizeQuery(cleaned)
-
-    // Extract keywords (remove stop words)
-    const stopWords = ["و", "في", "من", "على", "إلى", "the", "a", "an", "is", "are", "of", "to", "in"]
-    const keywords = words.filter((w) => !stopWords.includes(w) && w.length > 1)
-
     return {
       raw: rawQuery,
       cleaned,
       intent: bestIntent,
-      confidence: bestConfidence || 0.3,
-      entities,
-      category,
-      keywords,
+      confidence: bestConfidence || GENERIC_CONFIDENCE_FLOOR,
+      entities: this.extractEntities(cleaned),
+      category: this.categorizeQuery(cleaned),
+      keywords: words.filter(
+        (w) => !STOP_WORDS.has(w) && w.length > MIN_KEYWORD_LENGTH,
+      ),
     }
   }
 
-  /**
-   * Extract named entities from query
-   */
   private extractEntities(query: string): ExtractedEntity[] {
     const entities: ExtractedEntity[] = []
 
-    // App detection
     const appPatterns = ["تطبيق", "برنامج", "app", "application"]
     for (const pattern of appPatterns) {
       if (query.includes(pattern)) {
         const words = query.split(/\s+/)
         const idx = words.findIndex((w) => w.includes(pattern))
         if (idx < words.length - 1) {
-          entities.push({
-            type: "app",
-            value: words[idx + 1],
-            confidence: 0.7,
-          })
+          entities.push({ type: "app", value: words[idx + 1], confidence: 0.7 })
         }
       }
     }
 
-    // Topic detection based on keywords
     for (const [category, keywords] of Object.entries(CATEGORY_PATTERNS)) {
       for (const keyword of keywords) {
         if (query.includes(keyword)) {
-          entities.push({
-            type: "topic",
-            value: category,
-            confidence: 0.6,
-          })
+          entities.push({ type: "topic", value: category, confidence: 0.6 })
           break
         }
       }
@@ -267,42 +191,35 @@ class SmartSearchEngine {
     return entities
   }
 
-  /**
-   * Categorize query
-   */
   private categorizeQuery(query: string): string {
     for (const [category, keywords] of Object.entries(CATEGORY_PATTERNS)) {
       for (const keyword of keywords) {
-        if (query.includes(keyword)) {
-          return category
-        }
+        if (query.includes(keyword)) return category
       }
     }
     return "general"
   }
 
-  /**
-   * Search local DAG storage
-   */
+  // ============================================
+  // SOURCES
+  // ============================================
+
   private async searchLocal(query: SearchQuery): Promise<SearchResult[]> {
     const results: SearchResult[] = []
 
-    // Get all relevant nodes from DAG
     const nodes = await distributedDAG.query("")
 
     for (const nodeData of nodes) {
       const node = nodeData as DAGNode
       const score = this.calculateRelevance(node, query)
-      if (score > 0.1) {
+      if (score > RELEVANCE_THRESHOLD) {
         results.push(this.nodeToSearchResult(node, score, "local"))
       }
     }
 
-    // Add built-in apps
-    const builtInApps = this.getBuiltInApps()
-    for (const app of builtInApps) {
+    for (const app of getBuiltInApps()) {
       const score = this.calculateAppRelevance(app, query)
-      if (score > 0.1) {
+      if (score > RELEVANCE_THRESHOLD) {
         results.push({
           ...app,
           relevanceScore: score,
@@ -315,18 +232,17 @@ class SmartSearchEngine {
     return results
   }
 
-  /**
-   * Search network peers
-   */
   private async searchNetwork(query: SearchQuery): Promise<SearchResult[]> {
-    // In a real implementation, this would query connected peers
-    // For now, return simulated network results
+    // TODO(production): query connected peers. Until then, surface a
+    // single representative result for communication-related queries
+    // so the UI has something to render.
     const networkResults: SearchResult[] = []
 
-    // Simulate network search results based on query
     if (
       query.category === "communication" ||
-      query.keywords.some((k) => ["رسائل", "دردشة", "messages", "chat"].includes(k))
+      query.keywords.some((k) =>
+        ["رسائل", "دردشة", "messages", "chat"].includes(k),
+      )
     ) {
       networkResults.push({
         id: "net-msg-1",
@@ -334,33 +250,26 @@ class SmartSearchEngine {
         description: "تطبيق مراسلة P2P مع تشفير كامل وحذف تلقائي",
         url: "sgn://apps/secure-chat",
         type: "app",
-        author: {
-          id: "dev-1",
-          name: "مطور موثوق",
-          reputation: 85,
-          flow: 1200,
-        },
+        author: { id: "dev-1", name: "مطور موثوق", reputation: 85, flow: 1200 },
         relevanceScore: 0.9,
         reputationScore: 0.85,
         flowScore: 0.8,
         finalScore: 0.88,
         source: "network",
         metadata: { users: 3500, rating: 4.8 },
-        timestamp: Date.now() - 86400000,
+        timestamp: Date.now() - 86_400_000,
       })
     }
 
     return networkResults
   }
 
-  /**
-   * Search Web2 through secure gateway
-   */
   private async searchWeb2Gateway(query: SearchQuery): Promise<SearchResult[]> {
-    // Simulated Web2 results with privacy warnings
+    // TODO(production): proxy through the Web2 gateway with threat
+    // analysis. The current shape returns a single safe-looking demo
+    // result so the UI exercises the warnings path.
     const web2Results: SearchResult[] = []
 
-    // Only return Web2 results for specific queries
     if (query.intent === "informational") {
       web2Results.push({
         id: "web2-1",
@@ -374,7 +283,11 @@ class SmartSearchEngine {
         finalScore: 0.5,
         source: "web2-gateway",
         metadata: {},
-        warnings: ["محتوى من الويب التقليدي", "قد يحتوي على تتبع", "يُعرض عبر بوابة آمنة"],
+        warnings: [
+          "محتوى من الويب التقليدي",
+          "قد يحتوي على تتبع",
+          "يُعرض عبر بوابة آمنة",
+        ],
         timestamp: Date.now(),
       })
     }
@@ -382,84 +295,24 @@ class SmartSearchEngine {
     return web2Results
   }
 
-  /**
-   * Get built-in StarNet apps
-   */
-  private getBuiltInApps(): Omit<SearchResult, "relevanceScore" | "finalScore" | "source">[] {
-    return [
-      {
-        id: "builtin-messages",
-        title: "الرسائل المشفرة",
-        description: "تواصل آمن P2P مع تشفير من طرف لطرف",
-        url: "sgn://messages",
-        type: "app",
-        author: { id: "starnet", name: "StarNet", reputation: 100, flow: 10000 },
-        reputationScore: 1,
-        flowScore: 1,
-        metadata: { users: 5420, rating: 4.9, tags: ["messages", "chat", "رسائل", "دردشة", "تواصل"] },
-        timestamp: Date.now(),
-      },
-      {
-        id: "builtin-privacy",
-        title: "مدير الخصوصية",
-        description: "تحكم كامل في بياناتك وهويتك",
-        url: "sgn://privacy",
-        type: "app",
-        author: { id: "starnet", name: "StarNet", reputation: 100, flow: 10000 },
-        reputationScore: 1,
-        flowScore: 1,
-        metadata: { users: 2340, rating: 4.7, tags: ["privacy", "خصوصية", "أمان", "بيانات"] },
-        timestamp: Date.now(),
-      },
-      {
-        id: "builtin-browser",
-        title: "متصفح آمن",
-        description: "تصفح الويب التقليدي بأمان وخصوصية",
-        url: "sgn://browser",
-        type: "app",
-        author: { id: "starnet", name: "StarNet", reputation: 100, flow: 10000 },
-        reputationScore: 1,
-        flowScore: 1,
-        metadata: { users: 4120, rating: 4.6, tags: ["browser", "متصفح", "ويب", "تصفح"] },
-        timestamp: Date.now(),
-      },
-      {
-        id: "builtin-wallet",
-        title: "محفظة التدفق",
-        description: "إدارة رصيد التدفق والمعاملات",
-        url: "sgn://wallet",
-        type: "app",
-        author: { id: "starnet", name: "StarNet", reputation: 100, flow: 10000 },
-        reputationScore: 1,
-        flowScore: 1,
-        metadata: { users: 8900, rating: 4.8, tags: ["wallet", "محفظة", "تدفق", "flow"] },
-        timestamp: Date.now(),
-      },
-    ]
-  }
+  // ============================================
+  // RELEVANCE / RANKING
+  // ============================================
 
-  /**
-   * Calculate relevance score for DAG node
-   */
   private calculateRelevance(node: DAGNode, query: SearchQuery): number {
     let score = 0
     const content = JSON.stringify(node.data).toLowerCase()
 
-    // Keyword matching
     for (const keyword of query.keywords) {
-      if (content.includes(keyword)) {
-        score += 0.2
-      }
+      if (content.includes(keyword)) score += 0.2
     }
 
-    // Tag matching
     for (const keyword of query.keywords) {
       if (node.metadata.tags.some((tag) => tag.includes(keyword))) {
         score += 0.3
       }
     }
 
-    // Type matching based on intent
     if (query.intent === "navigational" && node.metadata.type === "app") {
       score += 0.2
     }
@@ -467,28 +320,16 @@ class SmartSearchEngine {
     return Math.min(score, 1)
   }
 
-  /**
-   * Calculate relevance for built-in apps
-   */
-  private calculateAppRelevance(
-    app: Omit<SearchResult, "relevanceScore" | "finalScore" | "source">,
-    query: SearchQuery,
-  ): number {
+  private calculateAppRelevance(app: BuiltInApp, query: SearchQuery): number {
     let score = 0
     const searchText = `${app.title} ${app.description}`.toLowerCase()
     const tags = (app.metadata.tags as string[]) || []
 
-    // Keyword matching
     for (const keyword of query.keywords) {
-      if (searchText.includes(keyword)) {
-        score += 0.3
-      }
-      if (tags.some((tag) => tag.includes(keyword))) {
-        score += 0.4
-      }
+      if (searchText.includes(keyword)) score += 0.3
+      if (tags.some((tag) => tag.includes(keyword))) score += 0.4
     }
 
-    // Category bonus
     if (query.category === "communication" && app.id.includes("messages")) {
       score += 0.3
     }
@@ -496,10 +337,11 @@ class SmartSearchEngine {
     return Math.min(score, 1)
   }
 
-  /**
-   * Convert DAG node to search result
-   */
-  private nodeToSearchResult(node: DAGNode, relevanceScore: number, source: SearchResult["source"]): SearchResult {
+  private nodeToSearchResult(
+    node: DAGNode,
+    relevanceScore: number,
+    source: SearchResult["source"],
+  ): SearchResult {
     const data = node.data as Record<string, unknown>
 
     return {
@@ -524,36 +366,29 @@ class SmartSearchEngine {
     }
   }
 
-  /**
-   * Rank results using multiple factors
-   */
-  private rankResults(results: SearchResult[], query: SearchQuery, options: SearchOptions): SearchResult[] {
-    // Calculate final scores
+  private rankResults(
+    results: SearchResult[],
+    options: SearchOptions,
+  ): SearchResult[] {
     const scored = results.map((result) => {
-      const weights = {
-        relevance: 0.4,
-        reputation: 0.3,
-        flow: 0.2,
-        recency: 0.1,
-      }
-
-      const recencyScore = 1 - Math.min((Date.now() - result.timestamp) / (30 * 24 * 60 * 60 * 1000), 1)
+      const recencyScore =
+        1 - Math.min((Date.now() - result.timestamp) / RECENCY_WINDOW_MS, 1)
 
       const finalScore =
-        result.relevanceScore * weights.relevance +
-        result.reputationScore * weights.reputation +
-        result.flowScore * weights.flow +
-        recencyScore * weights.recency
+        result.relevanceScore * RANK_WEIGHTS.relevance +
+        result.reputationScore * RANK_WEIGHTS.reputation +
+        result.flowScore * RANK_WEIGHTS.flow +
+        recencyScore * RANK_WEIGHTS.recency
 
       return { ...result, finalScore }
     })
 
-    // Apply minimum score filters
     const filtered = scored.filter(
-      (r) => r.reputationScore >= (options.minReputationScore || 0) && r.flowScore >= (options.minFlowScore || 0),
+      (r) =>
+        r.reputationScore >= (options.minReputationScore || 0) &&
+        r.flowScore >= (options.minFlowScore || 0),
     )
 
-    // Sort based on preference
     return filtered.sort((a, b) => {
       switch (options.sortBy) {
         case "reputation":
@@ -568,20 +403,24 @@ class SmartSearchEngine {
     })
   }
 
+  // ============================================
+  // VALUE FILTER + CACHE
+  // ============================================
+
   /**
-   * Apply value-based filtering
+   * Drop results whose content fails the SVP check. Results that would
+   * be invalid but still score above `MIN_VALUE_SCORE_FOR_DEMOTED_RESULT`
+   * are kept (demoted with a warning is currently not surfaced — to be
+   * wired up by the UI when it consumes `result.warnings`).
    */
-  private async applyValueFilters(
-    results: SearchResult[],
-    userValues?: Record<string, boolean>,
-  ): Promise<SearchResult[]> {
+  private async applyValueFilters(results: SearchResult[]): Promise<SearchResult[]> {
     const filtered: SearchResult[] = []
 
     for (const result of results) {
-      // Check content against value engine
-      const analysis = await valueEngine.analyzeContent(`${result.title} ${result.description}`)
-
-      if (analysis.isValid || analysis.score > 50) {
+      const analysis = await valueEngine.analyzeContent(
+        `${result.title} ${result.description}`,
+      )
+      if (analysis.isValid || analysis.score > MIN_VALUE_SCORE_FOR_DEMOTED_RESULT) {
         filtered.push(result)
       }
     }
@@ -589,34 +428,27 @@ class SmartSearchEngine {
     return filtered
   }
 
-  /**
-   * Generate cache key
-   */
   private getCacheKey(query: string, options: SearchOptions): string {
     return `${query}:${JSON.stringify(options)}`
   }
 
-  /**
-   * Get search history
-   */
+  // ============================================
+  // PUBLIC HISTORY / CACHE CONTROLS
+  // ============================================
+
+  /** Returns the most recent `HISTORY_LIMIT` queries. */
   getSearchHistory(): SearchQuery[] {
-    return [...this.searchHistory].slice(-50) // Last 50 searches
+    return [...this.searchHistory].slice(-HISTORY_LIMIT)
   }
 
-  /**
-   * Clear search history
-   */
   clearHistory(): void {
     this.searchHistory = []
   }
 
-  /**
-   * Clear cache
-   */
   clearCache(): void {
     this.resultCache.clear()
   }
 }
 
-// Singleton instance
+/** Process-wide singleton. */
 export const smartSearch = new SmartSearchEngine()

@@ -10,6 +10,15 @@ import { cryptoEngine } from "../core"
 import { distributedStorage } from "../storage/distributed-storage"
 import { messageCrypto } from "./crypto"
 import { createDemoData } from "./demo-data"
+import {
+  DELIVERY_DELAY_MS,
+  MESSAGES_TTL_MS,
+  PER_CHAT_HISTORY_LIMIT,
+  SEND_ACK_DELAY_MS,
+  STORAGE_KEYS,
+  TYPING_TIMEOUT_MS,
+} from "./engine-constants"
+import { formatMessageTimestamp } from "./engine-formatting"
 import type {
   Chat,
   Contact,
@@ -20,18 +29,6 @@ import type {
   PersistedMessageMap,
   TypingIndicator,
 } from "./types"
-
-const STORAGE_KEYS = {
-  contacts: "starnet_contacts",
-  chats: "starnet_chats",
-  messages: "starnet_messages",
-} as const
-
-const MESSAGES_TTL_MS = 30 * 24 * 60 * 60 * 1000 // 30 days
-const PER_CHAT_HISTORY_LIMIT = 100
-const SEND_ACK_DELAY_MS = 300
-const DELIVERY_DELAY_MS = 500
-const TYPING_TIMEOUT_MS = 5000
 
 export class MessagingEngine {
   private static instance: MessagingEngine
@@ -487,32 +484,12 @@ export class MessagingEngine {
     return partnerId ? this.contacts.get(partnerId) : undefined
   }
 
+  /**
+   * Format a timestamp for display in the chat list (Arabic locale).
+   * Delegates to the pure {@link formatMessageTimestamp} helper.
+   */
   formatTimestamp(timestamp: number): string {
-    const now = Date.now()
-    const diff = now - timestamp
-    const date = new Date(timestamp)
-
-    if (diff < 60000) return "الآن"
-    if (diff < 3600000) return `${Math.floor(diff / 60000)} د`
-    if (diff < 86400000) {
-      return date.toLocaleTimeString("ar-SA", {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    }
-    if (diff < 604800000) {
-      const days = [
-        "الأحد",
-        "الإثنين",
-        "الثلاثاء",
-        "الأربعاء",
-        "الخميس",
-        "الجمعة",
-        "السبت",
-      ]
-      return days[date.getDay()]
-    }
-    return date.toLocaleDateString("ar-SA", { month: "short", day: "numeric" })
+    return formatMessageTimestamp(timestamp)
   }
 }
 

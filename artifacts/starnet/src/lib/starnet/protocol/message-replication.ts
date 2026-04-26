@@ -1,102 +1,101 @@
-import { logger } from "../core"
 /**
- * Message Replication Protocol
- * Ensures messages are replicated across network for reliability
- * Implements TTL-based expiration
+ * ═══════════════════════════════════════════════════════════════
+ * Message Replication Engine
+ * ═══════════════════════════════════════════════════════════════
+ *
+ * Replicates encrypted messages across the SGN peer mesh for
+ * survivability, with TTL-based expiry and a gossip fill-in for
+ * peers that come online late.
+ *
+ *   - In-memory map  — fast hot path (`getMessage`, `getStats`)
+ *   - Distributed storage — durable per-peer persistence with TTL
+ *   - SGN messaging  — replicate / fetch / delete / gossip wire ops
+ *
+ * Implementation is split for readability:
+ *   - `message-replication-types.ts` — types, message contracts, tunables
+ *   - `message-replication.ts`       — this file — engine + singleton
  */
 
-import { sgnProtocolEngine } from "./sgn-protocol"
-import { peerDiscovery } from "./peer-discovery"
+import { cryptoEngine, logger } from "../core"
 import { distributedStorage } from "../storage/distributed-storage"
-import { cryptoEngine } from "../core"
 
-// ═══════════════════════════════════════════════════════════════
-// TYPES
-// ═══════════════════════════════════════════════════════════════
+import { peerDiscovery } from "./peer-discovery"
+import { sgnProtocolEngine } from "./sgn-protocol"
 
-export interface ReplicatedMessage {
-  id: string
-  content: unknown
-  senderId: string
-  receiverId: string
-  timestamp: number
-  ttl: number // Time to live in milliseconds
-  expiresAt: number
-  replicaCount: number
-  replicas: string[] // Peer IDs holding replicas
-  hash: string
-  signature: string
-}
+import {
+  GOSSIP_FANOUT,
+  GOSSIP_INTERVAL_MS,
+  MAX_GOSSIP_MESSAGES,
+  MAX_MESSAGE_AGE_MS,
+  MIN_REPLICAS,
+  REPLICATION_TIMEOUT_MS,
+  TARGET_REPLICAS,
+  TTL_CHECK_INTERVAL_MS,
+  isReplicationWireMsg,
+  type MessageGossip,
+  type ReplicatedMessage,
+  type ReplicationAck,
+  type ReplicationRequest,
+  type ReplicationStats,
+  type ReplicationStatus,
+} from "./message-replication-types"
 
-export interface ReplicationRequest {
-  messageId: string
-  message: ReplicatedMessage
-  requesterId: string
-  priority: "low" | "normal" | "high"
-}
-
-export interface ReplicationAck {
-  messageId: string
-  peerId: string
-  timestamp: number
-  success: boolean
-}
-
-export interface MessageGossip {
-  messageIds: string[]
-  fromPeer: string
-  timestamp: number
-}
-
-// ═══════════════════════════════════════════════════════════════
-// CONFIGURATION
-// ═══════════════════════════════════════════════════════════════
-
-const TARGET_REPLICAS = 3
-const MIN_REPLICAS = 2
-const REPLICATION_TIMEOUT = 5000 // 5 seconds
-const GOSSIP_INTERVAL = 30000 // 30 seconds
-const TTL_CHECK_INTERVAL = 10000 // 10 seconds
-const MAX_MESSAGE_AGE = 30 * 24 * 60 * 60 * 1000 // 30 days
-
-// ═══════════════════════════════════════════════════════════════
-// MESSAGE REPLICATION ENGINE
-// ═══════════════════════════════════════════════════════════════
+// Re-export the type surface so existing imports
+// `from "@/lib/starnet/protocol/message-replication"` keep working.
+export type {
+  MessageGossip,
+  ReplicatedMessage,
+  ReplicationAck,
+  ReplicationRequest,
+  ReplicationStats,
+  ReplicationStatus,
+} from "./message-replication-types"
 
 class MessageReplicationEngine {
   private messages = new Map<string, ReplicatedMessage>()
   private replicationQueue: ReplicatedMessage[] = []
-  private gossipInterval: NodeJS.Timeout | null = null
-  private ttlCheckInterval: NodeJS.Timeout | null = null
+  private gossipInterval: ReturnType<typeof setInterval> | null = null
+  private ttlCheckInterval: ReturnType<typeof setInterval> | null = null
   private pendingReplications = new Map<string, number>()
+
+  // ============================================
+  // LIFECYCLE
+  // ============================================
 
   async initialize(): Promise<void> {
     logger.log("INFO", "MessageReplication", "Initializing...")
 
-    // Load existing messages from storage
     await this.loadMessages()
-
-    // Setup message handlers
     this.setupMessageHandlers()
-
-    // Start background tasks
     this.startGossip()
     this.startTTLCheck()
 
     logger.log("INFO", "MessageReplication", "Initialized")
   }
 
-  /**
-   * Store and replicate a message
-   */
+  shutdown(): void {
+    if (this.gossipInterval) clearInterval(this.gossipInterval)
+    if (this.ttlCheckInterval) clearInterval(this.ttlCheckInterval)
+    this.gossipInterval = null
+    this.ttlCheckInterval = null
+    logger.log("INFO", "MessageReplication", "Shutdown complete")
+  }
+
+  // ============================================
+  // PUBLIC CRUD
+  // ============================================
+
+  /** Persist a message and replicate it to up to `TARGET_REPLICAS` peers. */
   async replicateMessage(
     content: unknown,
     senderId: string,
     receiverId: string,
-    ttl: number = MAX_MESSAGE_AGE,
+    ttl: number = MAX_MESSAGE_AGE_MS,
   ): Promise<ReplicatedMessage> {
     const timestamp = Date.now()
-    const messageId = await cryptoEngine.hash(JSON.stringify({ content, senderId, receiverId, timestamp }))
+    const messageId = await cryptoEngine.hash(
+      JSON.stringify({ content, senderId, receiverId, timestamp }),
+    )
 
     const message: ReplicatedMessage = {
       id: messageId,
@@ -112,88 +111,93 @@ class MessageReplicationEngine {
       signature: "",
     }
 
-    // Store locally first
     this.messages.set(messageId, message)
     await this.saveMessage(message)
-
-    // Add to replication queue
     this.replicationQueue.push(message)
-
-    // Start replication
     await this.performReplication(message)
 
-    logger.log("INFO", "MessageReplication", "Replicated message:", messageId.substring(0, 16))
-
+    logger.log(
+      "INFO",
+      "MessageReplication",
+      "Replicated message:",
+      messageId.substring(0, 16),
+    )
     return message
   }
 
   /**
-   * Retrieve a message by ID
+   * Read a message by id. Cache fall-through: memory → distributed
+   * storage → peers. Returns `undefined` for missing/expired messages.
    */
-  async getMessage(messageId: string): Promise<ReplicatedMessage | null | undefined> {
-    // Check local storage
+  async getMessage(messageId: string): Promise<ReplicatedMessage | undefined> {
     let message = this.messages.get(messageId)
 
     if (!message) {
-      // Try to load from distributed storage
-      const stored = (await distributedStorage.getItem(`msg:${messageId}`)) as ReplicatedMessage | null | undefined
+      const stored = (await distributedStorage.getItem(`msg:${messageId}`)) as
+        | ReplicatedMessage
+        | null
+        | undefined
       message = stored || undefined
-
-      if (message) {
-        this.messages.set(messageId, message)
-      }
+      if (message) this.messages.set(messageId, message)
     }
 
-    // Check TTL
     if (message && this.hasExpired(message)) {
       await this.deleteMessage(messageId)
       return undefined
     }
 
-    // If not found locally, request from peers
     if (!message) {
       message = await this.requestFromPeers(messageId)
     }
 
-    return message || undefined
+    return message
   }
 
   /**
-   * Delete a message
+   * Delete a message and notify every known replica peer.
+   *
+   * NOTE: the previous implementation looked up the message via
+   * `this.messages.get(...)` *after* deleting it, which always
+   * returned `undefined` and so never broadcast the deletion. We now
+   * snapshot `replicas` before the local delete.
    */
   async deleteMessage(messageId: string): Promise<void> {
+    const snapshot = this.messages.get(messageId)
+    const replicas = snapshot?.replicas ?? []
+
     this.messages.delete(messageId)
     await distributedStorage.removeItem(`msg:${messageId}`)
 
-    // Broadcast deletion to replicas
-    const message = this.messages.get(messageId)
-    if (message) {
-      for (const peerId of message.replicas) {
-        try {
-          await sgnProtocolEngine.sendMessage(peerId, "data", {
-            type: "message-delete",
-            messageId,
-            timestamp: Date.now(),
-          })
-        } catch (error) {
-          logger.log("WARN", "MessageReplication", "Failed to notify peer of deletion:", peerId.substring(0, 16))
-        }
+    for (const peerId of replicas) {
+      try {
+        await sgnProtocolEngine.sendMessage(peerId, "data", {
+          type: "message-delete",
+          messageId,
+          timestamp: Date.now(),
+        })
+      } catch {
+        logger.log(
+          "WARN",
+          "MessageReplication",
+          "Failed to notify peer of deletion:",
+          peerId.substring(0, 16),
+        )
       }
     }
 
-    logger.log("INFO", "MessageReplication", "Deleted message:", messageId.substring(0, 16))
+    logger.log(
+      "INFO",
+      "MessageReplication",
+      "Deleted message:",
+      messageId.substring(0, 16),
+    )
   }
 
-  /**
-   * Get replication status for a message
-   */
-  getReplicationStatus(messageId: string): {
-    messageId: string
-    replicaCount: number
-    targetReplicas: number
-    isFullyReplicated: boolean
-    expiresIn: number
-  } | null {
+  // ============================================
+  // INSPECTORS
+  // ============================================
+
+  getReplicationStatus(messageId: string): ReplicationStatus | null {
     const message = this.messages.get(messageId)
     if (!message) return null
 
@@ -206,11 +210,30 @@ class MessageReplicationEngine {
     }
   }
 
-  /**
-   * Perform replication to peers
-   */
+  getStats(): ReplicationStats {
+    const messages = Array.from(this.messages.values())
+    const replicatedMessages = messages.filter(
+      (m) => m.replicaCount >= MIN_REPLICAS,
+    ).length
+
+    const averageReplicaCount =
+      messages.length > 0
+        ? messages.reduce((sum, m) => sum + m.replicaCount, 0) / messages.length
+        : 0
+
+    return {
+      totalMessages: messages.length,
+      replicatedMessages,
+      pendingReplications: this.pendingReplications.size,
+      averageReplicaCount: Math.round(averageReplicaCount * 10) / 10,
+    }
+  }
+
+  // ============================================
+  // REPLICATION (private)
+  // ============================================
+
   private async performReplication(message: ReplicatedMessage): Promise<void> {
-    // Get available storage peers
     const storagePeers = peerDiscovery.findPeersWithCapability("storage")
 
     if (storagePeers.length === 0) {
@@ -218,7 +241,7 @@ class MessageReplicationEngine {
       return
     }
 
-    // Select peers that don't already have the message
+    // Select peers that don't already have the message.
     const targetPeers = storagePeers
       .filter((peer) => !message.replicas.includes(peer.id))
       .slice(0, TARGET_REPLICAS - message.replicaCount)
@@ -242,20 +265,28 @@ class MessageReplicationEngine {
           message.replicaCount++
           await this.saveMessage(message)
 
-          logger.log("INFO", "MessageReplication", "Replicated to peer:", peer.id.substring(0, 16))
+          logger.log(
+            "INFO",
+            "MessageReplication",
+            "Replicated to peer:",
+            peer.id.substring(0, 16),
+          )
           return true
         }
-
         return false
-      } catch (error) {
-        logger.log("WARN", "MessageReplication", "Failed to replicate to peer:", peer.id.substring(0, 16))
+      } catch {
+        logger.log(
+          "WARN",
+          "MessageReplication",
+          "Failed to replicate to peer:",
+          peer.id.substring(0, 16),
+        )
         return false
       }
     })
 
     await Promise.allSettled(replicationPromises)
 
-    // Track pending replications
     if (message.replicaCount < MIN_REPLICAS) {
       this.pendingReplications.set(message.id, Date.now())
     } else {
@@ -263,10 +294,9 @@ class MessageReplicationEngine {
     }
   }
 
-  /**
-   * Request message from peers
-   */
-  private async requestFromPeers(messageId: string): Promise<ReplicatedMessage | undefined> {
+  private async requestFromPeers(
+    messageId: string,
+  ): Promise<ReplicatedMessage | undefined> {
     const storagePeers = peerDiscovery.findPeersWithCapability("storage")
 
     for (const peer of storagePeers) {
@@ -275,63 +305,90 @@ class MessageReplicationEngine {
           type: "message-fetch",
           messageId,
         })
-
-        // In real implementation, wait for response with timeout
-        logger.log("INFO", "MessageReplication", "Requested message from peer:", peer.id.substring(0, 16))
-      } catch (error) {
-        logger.log("WARN", "MessageReplication", "Failed to request from peer:", peer.id.substring(0, 16))
+        // TODO(production): wait for the matching `message-fetch-response`
+        // via a request/response correlation id rather than fire-and-forget.
+        logger.log(
+          "INFO",
+          "MessageReplication",
+          "Requested message from peer:",
+          peer.id.substring(0, 16),
+        )
+      } catch {
+        logger.log(
+          "WARN",
+          "MessageReplication",
+          "Failed to request from peer:",
+          peer.id.substring(0, 16),
+        )
       }
     }
 
     return undefined
   }
 
+  // ============================================
+  // WIRE HANDLERS (private)
+  // ============================================
+
   /**
-   * Setup message handlers
+   * Wire the SGN `data` channel to handle the six replication
+   * message variants. All payloads are validated through
+   * {@link isReplicationWireMsg} — anything else is silently
+   * ignored, never coerced.
    */
   private setupMessageHandlers(): void {
-    // Handle replication requests
     sgnProtocolEngine.onMessage("data", async (message) => {
-      const payload = message.payload as any
+      const payload = message.payload
+      if (!isReplicationWireMsg(payload)) return
 
-      if (payload.type === "message-replicate") {
-        const request = payload.request as ReplicationRequest
-        await this.handleReplicationRequest(request, message.senderId)
-      } else if (payload.type === "message-fetch") {
-        await this.handleFetchRequest(payload.messageId, message.senderId)
-      } else if (payload.type === "message-fetch-response") {
-        await this.handleFetchResponse(payload.message as ReplicatedMessage)
-      } else if (payload.type === "message-delete") {
-        await this.deleteMessage(payload.messageId)
-      } else if (payload.type === "message-gossip") {
-        await this.handleGossip(payload as MessageGossip)
+      switch (payload.type) {
+        case "message-replicate":
+          await this.handleReplicationRequest(payload.request, message.senderId)
+          return
+        case "message-fetch":
+          await this.handleFetchRequest(payload.messageId, message.senderId)
+          return
+        case "message-fetch-response":
+          await this.handleFetchResponse(payload.message)
+          return
+        case "message-delete":
+          await this.deleteMessage(payload.messageId)
+          return
+        case "message-gossip":
+          await this.handleGossip(payload)
+          return
+        case "replication-ack":
+          // Acks are observational for now — replica counts are advanced
+          // optimistically when the originating `sendMessage` resolves.
+          return
       }
     })
   }
 
-  /**
-   * Handle incoming replication request
-   */
-  private async handleReplicationRequest(request: ReplicationRequest, fromPeer: string): Promise<void> {
+  private async handleReplicationRequest(
+    request: ReplicationRequest,
+    fromPeer: string,
+  ): Promise<void> {
     const { message } = request
 
-    // Check if we already have it
     if (this.messages.has(message.id)) {
-      logger.log("INFO", "MessageReplication", "Already have message:", message.id.substring(0, 16))
+      logger.log(
+        "INFO",
+        "MessageReplication",
+        "Already have message:",
+        message.id.substring(0, 16),
+      )
       return
     }
 
-    // Check TTL
     if (this.hasExpired(message)) {
       logger.log("INFO", "MessageReplication", "Message expired, not storing")
       return
     }
 
-    // Store the message
     this.messages.set(message.id, message)
     await this.saveMessage(message)
 
-    // Send acknowledgment
     const ack: ReplicationAck = {
       messageId: message.id,
       peerId: sgnProtocolEngine.getPeerId()?.id || "",
@@ -344,60 +401,68 @@ class MessageReplicationEngine {
       ack,
     })
 
-    logger.log("INFO", "MessageReplication", "Stored replica:", message.id.substring(0, 16))
+    logger.log(
+      "INFO",
+      "MessageReplication",
+      "Stored replica:",
+      message.id.substring(0, 16),
+    )
   }
 
-  /**
-   * Handle fetch request
-   */
-  private async handleFetchRequest(messageId: string, fromPeer: string): Promise<void> {
+  private async handleFetchRequest(
+    messageId: string,
+    fromPeer: string,
+  ): Promise<void> {
     const message = this.messages.get(messageId)
-
     if (message && !this.hasExpired(message)) {
       await sgnProtocolEngine.sendMessage(fromPeer, "data", {
         type: "message-fetch-response",
         message,
       })
-
-      logger.log("INFO", "MessageReplication", "Sent message to peer:", fromPeer.substring(0, 16))
+      logger.log(
+        "INFO",
+        "MessageReplication",
+        "Sent message to peer:",
+        fromPeer.substring(0, 16),
+      )
     }
   }
 
-  /**
-   * Handle fetch response
-   */
   private async handleFetchResponse(message: ReplicatedMessage): Promise<void> {
     if (!this.messages.has(message.id) && !this.hasExpired(message)) {
       this.messages.set(message.id, message)
       await this.saveMessage(message)
-
-      logger.log("INFO", "MessageReplication", "Received message from peer:", message.id.substring(0, 16))
+      logger.log(
+        "INFO",
+        "MessageReplication",
+        "Received message from peer:",
+        message.id.substring(0, 16),
+      )
     }
   }
 
-  /**
-   * Handle gossip
-   */
   private async handleGossip(gossip: MessageGossip): Promise<void> {
-    // Check which messages we're missing
     const missingIds = gossip.messageIds.filter((id) => !this.messages.has(id))
+    if (missingIds.length === 0) return
 
-    if (missingIds.length > 0) {
-      logger.log("INFO", "MessageReplication", "Missing", [missingIds.length, "messages, requesting..."])
-
-      for (const messageId of missingIds) {
-        await this.requestFromPeers(messageId)
-      }
+    logger.log("INFO", "MessageReplication", "Missing", [
+      missingIds.length,
+      "messages, requesting...",
+    ])
+    for (const messageId of missingIds) {
+      await this.requestFromPeers(messageId)
     }
   }
 
-  /**
-   * Start gossip protocol
-   */
+  // ============================================
+  // BACKGROUND TASKS (private)
+  // ============================================
+
   private startGossip(): void {
     this.gossipInterval = setInterval(async () => {
-      const messageIds = Array.from(this.messages.keys()).slice(-50) // Last 50 messages
-
+      const messageIds = Array.from(this.messages.keys()).slice(
+        -MAX_GOSSIP_MESSAGES,
+      )
       if (messageIds.length === 0) return
 
       const gossip: MessageGossip = {
@@ -406,116 +471,72 @@ class MessageReplicationEngine {
         timestamp: Date.now(),
       }
 
-      // Send to random peers
-      const peers = peerDiscovery.getPeers().slice(0, 3)
+      const peers = peerDiscovery.getPeers().slice(0, GOSSIP_FANOUT)
       for (const peer of peers) {
         try {
           await sgnProtocolEngine.sendMessage(peer.id, "data", {
             type: "message-gossip",
             ...gossip,
           })
-        } catch (error) {
-          // Ignore
+        } catch {
+          // Best-effort; ignore gossip send failures.
         }
       }
-    }, GOSSIP_INTERVAL)
+    }, GOSSIP_INTERVAL_MS)
   }
 
-  /**
-   * Start TTL checking
-   */
   private startTTLCheck(): void {
     this.ttlCheckInterval = setInterval(async () => {
       const now = Date.now()
       const expiredMessages: string[] = []
 
       for (const [messageId, message] of this.messages) {
-        if (this.hasExpired(message)) {
-          expiredMessages.push(messageId)
-        }
+        if (this.hasExpired(message)) expiredMessages.push(messageId)
       }
 
-      // Delete expired messages
       for (const messageId of expiredMessages) {
         await this.deleteMessage(messageId)
-        logger.log("INFO", "MessageReplication", "Expired message:", messageId.substring(0, 16))
+        logger.log(
+          "INFO",
+          "MessageReplication",
+          "Expired message:",
+          messageId.substring(0, 16),
+        )
       }
 
-      // Retry pending replications
+      // Retry pending replications that have been stuck past the timeout.
       for (const [messageId, timestamp] of this.pendingReplications) {
-        if (now - timestamp > REPLICATION_TIMEOUT) {
+        if (now - timestamp > REPLICATION_TIMEOUT_MS) {
           const message = this.messages.get(messageId)
-          if (message) {
-            await this.performReplication(message)
-          }
+          if (message) await this.performReplication(message)
         }
       }
-    }, TTL_CHECK_INTERVAL)
+    }, TTL_CHECK_INTERVAL_MS)
   }
 
-  /**
-   * Check if message has expired
-   */
+  // ============================================
+  // PERSISTENCE HELPERS (private)
+  // ============================================
+
   private hasExpired(message: ReplicatedMessage): boolean {
     return Date.now() > message.expiresAt
   }
 
-  /**
-   * Save message to storage
-   */
   private async saveMessage(message: ReplicatedMessage): Promise<void> {
     const ttl = message.expiresAt - Date.now()
     if (ttl > 0) {
       await distributedStorage.setItem(`msg:${message.id}`, message, {
         ttl,
-        replicate: false, // We handle replication manually
+        replicate: false, // Replication is handled here, not by the storage layer.
       })
     }
   }
 
-  /**
-   * Load messages from storage
-   */
   private async loadMessages(): Promise<void> {
-    // Messages are loaded on-demand from distributed storage
+    // Messages are loaded on-demand from distributed storage in `getMessage`.
     logger.log("INFO", "MessageReplication", "Ready to load messages on demand")
-  }
-
-  /**
-   * Get statistics
-   */
-  getStats(): {
-    totalMessages: number
-    replicatedMessages: number
-    pendingReplications: number
-    averageReplicaCount: number
-  } {
-    const messages = Array.from(this.messages.values())
-    const replicatedMessages = messages.filter((m) => m.replicaCount >= MIN_REPLICAS).length
-
-    const averageReplicaCount =
-      messages.length > 0 ? messages.reduce((sum, m) => sum + m.replicaCount, 0) / messages.length : 0
-
-    return {
-      totalMessages: messages.length,
-      replicatedMessages,
-      pendingReplications: this.pendingReplications.size,
-      averageReplicaCount: Math.round(averageReplicaCount * 10) / 10,
-    }
-  }
-
-  /**
-   * Shutdown
-   */
-  shutdown(): void {
-    if (this.gossipInterval) {
-      clearInterval(this.gossipInterval)
-    }
-    if (this.ttlCheckInterval) {
-      clearInterval(this.ttlCheckInterval)
-    }
-    logger.log("INFO", "MessageReplication", "Shutdown complete")
   }
 }
 
+/** Process-wide singleton. */
 export const messageReplicationEngine = new MessageReplicationEngine()
